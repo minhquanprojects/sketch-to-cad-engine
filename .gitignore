@@ -45,3 +45,5 @@ Thumbs.db
 # Generated drawings
 out/
 output/
+out*/
+test_sketch*

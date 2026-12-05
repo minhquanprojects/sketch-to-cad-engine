@@ -27,7 +27,7 @@ class DetectorConfig:
 
     max_side: int = 1600
     """Larger images are downscaled so the longest side equals this value."""
-    threshold_offset: int = 12
+    threshold_offset: int = 6
     """How much darker than its neighbourhood a pixel must be to count as ink."""
     min_size_ratio: float = 0.03
     """Features smaller than this fraction of the image diagonal are ignored."""
@@ -55,7 +55,7 @@ def load_image(path: str | Path) -> np.ndarray:
 def preprocess(image: np.ndarray, config: DetectorConfig) -> np.ndarray:
     """Return a binary mask (ink = 255) of the sketch."""
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
     block = max(31, (max(gray.shape) // 20) | 1)  # must be odd
     binary = cv2.adaptiveThreshold(
         blurred,
@@ -76,6 +76,48 @@ def _stroke_width(mask: np.ndarray) -> float:
     if perimeter == 0:
         return 1.0
     return max(1.0, 2.0 * cv2.countNonZero(mask) / perimeter)
+
+
+def _detect_circles(
+    mask: np.ndarray, min_size: float
+) -> tuple[list[Circle], np.ndarray]:
+    """Find circular outer contours and return their perimeter mask."""
+    contours, _ = cv2.findContours(
+        mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+    )
+    circle_mask = np.zeros_like(mask)
+    circles: list[Circle] = []
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        perimeter = cv2.arcLength(contour, True)
+        if area <= 0 or perimeter <= 0:
+            continue
+        x, y, width, height = cv2.boundingRect(contour)
+        if min(width, height) < min_size or min(width, height) / max(
+            width, height
+        ) < 0.8:
+            continue
+        circularity = 4 * math.pi * area / perimeter**2
+        if circularity <= 0.55:
+            continue
+
+        (cx, cy), radius = cv2.minEnclosingCircle(contour)
+        local_mask = mask[y : y + height, x : x + width]
+        stroke = _stroke_width(local_mask)
+        circles.append(
+            Circle(
+                center=Point(x=float(cx), y=float(cy)),
+                radius=max(1.0, float(radius) - stroke / 2),
+            )
+        )
+        cv2.circle(
+            circle_mask,
+            (int(round(cx)), int(round(cy))),
+            int(round(radius)),
+            255,
+            max(3, int(math.ceil(stroke * 5.0))),
+        )
+    return circles, circle_mask
 
 
 def _snap_rect_angle(
@@ -285,10 +327,11 @@ def detect(
     min_size = config.min_size_ratio * math.hypot(width, height)
 
     binary = preprocess(image, config)
+    circles, circle_mask = _detect_circles(binary, min_size)
+    binary = cv2.bitwise_and(binary, cv2.bitwise_not(circle_mask))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
 
     rectangles: list[Rectangle] = []
-    circles: list[Circle] = []
     lines: list[LineSegment] = []
 
     for label in range(1, count):
@@ -328,7 +371,18 @@ def detect(
                 center = Point(
                     x=shape.center.x + offset[0], y=shape.center.y + offset[1]
                 )
-                circles.append(shape.model_copy(update={"center": center}))
+                local_circle = shape.model_copy(update={"center": center})
+                if not any(
+                    math.hypot(
+                        known.center.x - local_circle.center.x,
+                        known.center.y - local_circle.center.y,
+                    )
+                    <= max(stroke, 3.0)
+                    and abs(known.radius - local_circle.radius)
+                    <= max(stroke, 3.0)
+                    for known in circles
+                ):
+                    circles.append(local_circle)
             else:
                 vertices = shape + offset
                 lines.extend(
