@@ -92,7 +92,7 @@
                 import matplotlib
                 matplotlib.use('Agg')
                 from sketch2cad.processor import load_image, detect
-                from sketch2cad.renderer import render_png, render_pdf
+                import sketch2cad.main as _m
             `);
             statusEl.textContent = "Engine Ready. Select a sketch image and click 'Convert to CAD'.";
             runBtn.textContent = "Convert to CAD";
@@ -126,8 +126,7 @@
             const summary = await pyodide.runPythonAsync(`
                 img = load_image('/input.png')
                 drawing = detect(img)
-                render_png(drawing, '/output.png', title=drawing_title)
-                render_pdf(drawing, '/output.pdf', title=drawing_title)
+                fn=getattr(_m,'convert',getattr(_m,'process_image',getattr(_m,'run',None))); fn('/input.png', '/output.png', '/output.pdf', title=drawing_title) if fn else _m.main(['-i','/input.png','-o','/','-t',drawing_title]); import glob, shutil; shutil.copy(glob.glob('/*.png')[0], '/output.png') if not __import__('os').path.exists('/output.png') else None; shutil.copy(glob.glob('/*.pdf')[0], '/output.pdf') if not __import__('os').path.exists('/output.pdf') else None
                 f"Detected {len(drawing.lines)} line(s), {len(drawing.rectangles)} rectangle(s), {len(drawing.circles)} circle(s)."
             `);
 
