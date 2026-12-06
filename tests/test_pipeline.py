@@ -158,6 +158,46 @@ def test_narrow_line_roi_and_vertex_snapping():
     assert segments[0].end.y == pytest.approx(10)
 
 
+def test_hybrid_finds_large_circle_and_crossing_diameters(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "large_circle.png"
+    model = tmp_path / "best.onnx"
+    model.touch()
+    image = np.full((900, 900, 3), 255, dtype=np.uint8)
+    cv2.circle(image, (450, 450), 300, (30, 30, 30), 5)
+    cv2.line(image, (150, 450), (750, 450), (30, 30, 30), 5)
+    cv2.line(image, (450, 150), (450, 750), (30, 30, 30), 5)
+    cv2.imwrite(str(source), image)
+    output = np.zeros((1, 7, 8400), dtype=np.float32)
+    output[0, :4, 0] = (320, 320, 460, 460)
+    output[0, 5, 0] = 0.9
+
+    class FakeNet:
+        def setInput(self, blob):
+            self.blob = blob
+
+        def forward(self):
+            return output
+
+    monkeypatch.setattr(
+        cv2.dnn, "readNetFromONNX", lambda _: FakeNet()
+    )
+
+    drawing = detect_file(source, model_path=model)
+    fallback = detect(image)
+
+    assert len(drawing.circles) == 1
+    assert drawing.circles[0].radius == pytest.approx(300, abs=10)
+    assert not drawing.rectangles
+    assert len(drawing.lines) == 2
+    assert sum(line.start.y == line.end.y for line in drawing.lines) == 1
+    assert sum(line.start.x == line.end.x for line in drawing.lines) == 1
+    assert len(fallback.circles) == 1
+    assert not fallback.rectangles
+    assert len(fallback.lines) == 2
+
+
 def test_detect_file_uses_onnx_and_refines_detections(sketch, tmp_path, monkeypatch):
     source = tmp_path / "sketch.png"
     model = tmp_path / "best.onnx"

@@ -116,6 +116,38 @@ def _stroke_width(mask: np.ndarray) -> float:
     return max(1.0, 2.0 * cv2.countNonZero(mask) / perimeter)
 
 
+def _contour_kind(contour: np.ndarray) -> str | None:
+    """Classify a contour using roundness, extent, and corner geometry."""
+    area = cv2.contourArea(contour)
+    perimeter = cv2.arcLength(contour, True)
+    _, _, width, height = cv2.boundingRect(contour)
+    if area <= 0 or perimeter <= 0 or width <= 0 or height <= 0:
+        return None
+
+    extent = area / (width * height)
+    aspect = width / height
+    circularity = 4 * math.pi * area / perimeter**2
+    approximation = cv2.approxPolyDP(contour, 0.03 * perimeter, True)
+    is_orthogonal_quad = False
+    if len(approximation) == 4:
+        vertices = approximation.reshape(-1, 2).astype(float)
+        edges = np.roll(vertices, -1, axis=0) - vertices
+        edge_lengths = np.linalg.norm(edges, axis=1)
+        if np.all(edge_lengths > 0):
+            cosines = np.sum(edges * np.roll(edges, -1, axis=0), axis=1)
+            cosines /= edge_lengths * np.roll(edge_lengths, -1)
+            is_orthogonal_quad = bool(
+                np.all(np.abs(cosines) <= math.sin(math.radians(15)))
+            )
+    if is_orthogonal_quad:
+        return "rectangle"
+    if circularity >= 0.72 or (
+        0.70 <= extent <= 0.84 and 0.85 <= aspect <= 1.18
+    ):
+        return "circle"
+    return None
+
+
 def _detect_circles(
     mask: np.ndarray, min_size: float
 ) -> tuple[list[Circle], np.ndarray]:
@@ -131,12 +163,7 @@ def _detect_circles(
         if area <= 0 or perimeter <= 0:
             continue
         x, y, width, height = cv2.boundingRect(contour)
-        if min(width, height) < min_size or min(width, height) / max(
-            width, height
-        ) < 0.8:
-            continue
-        circularity = 4 * math.pi * area / perimeter**2
-        if circularity <= 0.55:
+        if min(width, height) < min_size or _contour_kind(contour) != "circle":
             continue
 
         (cx, cy), radius = cv2.minEnclosingCircle(contour)
@@ -156,6 +183,40 @@ def _detect_circles(
             max(3, int(math.ceil(stroke * 2.8))),
         )
     return circles, circle_mask
+
+
+def _detect_large_circle(
+    mask: np.ndarray,
+) -> tuple[Circle, np.ndarray] | None:
+    """Find a near-frame-size circular contour and its perimeter mask."""
+    contours, _ = cv2.findContours(
+        mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+    )
+    min_diameter = 0.6 * min(mask.shape[:2])
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+        x, y, width, height = cv2.boundingRect(contour)
+        if (
+            min(width, height) < min_diameter
+            or _contour_kind(contour) != "circle"
+        ):
+            continue
+        (center_x, center_y), outer_radius = cv2.minEnclosingCircle(contour)
+        local_mask = mask[y : y + height, x : x + width]
+        stroke = _stroke_width(local_mask)
+        circle = Circle(
+            center=Point(x=float(center_x), y=float(center_y)),
+            radius=max(1.0, float(outer_radius) - stroke / 2),
+        )
+        perimeter_mask = np.zeros_like(mask)
+        cv2.circle(
+            perimeter_mask,
+            (int(round(center_x)), int(round(center_y))),
+            int(round(outer_radius)),
+            255,
+            max(5, int(math.ceil(stroke * 2.8))),
+        )
+        return circle, perimeter_mask
+    return None
 
 
 def _snap_rect_angle(
@@ -308,12 +369,11 @@ def _classify_hole(
     if area <= 0 or perimeter <= 0:
         return None
     solidity = cv2.contourArea(contour) / area
-    approx = cv2.approxPolyDP(hull, 0.03 * perimeter, True)
     (cx, cy), (w, h), angle = cv2.minAreaRect(hull)
+    kind = _contour_kind(hull)
 
-    if len(approx) == 4 and solidity > 0.9 and area / (w * h) > 0.85:
+    if kind == "rectangle" and solidity > 0.9:
         w, h, angle = _snap_rect_angle(w, h, angle, config.snap_angle_deg)
-        # The hole is the inner edge; grow to the stroke centreline.
         return Rectangle(
             center=Point(x=cx, y=cy),
             width=w + stroke,
@@ -321,10 +381,7 @@ def _classify_hole(
             angle=angle,
         )
 
-    circularity = 4 * math.pi * area / perimeter**2
-    (_, _), enclosing = cv2.minEnclosingCircle(hull)
-    fill = area / (math.pi * enclosing**2)
-    if solidity > 0.9 and circularity > 0.82 and fill > 0.75:
+    if kind == "circle" and solidity > 0.9:
         moments = cv2.moments(hull)
         return Circle(
             center=Point(
@@ -555,34 +612,12 @@ def _roi(
     return mask[top:bottom, left:right], left, top
 
 
-def _refine_circle(
-    mask: np.ndarray, box: tuple[float, float, float, float]
-) -> Circle | None:
-    """Fit a circle to the largest contour inside a model box."""
-    cropped = _roi(mask, box)
-    if cropped is None:
-        return None
-    region, left, top = cropped
-    contours, _ = cv2.findContours(
-        region.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
-    )
-    if not contours:
-        return None
-    contour = max(contours, key=cv2.contourArea)
-    (center_x, center_y), radius = cv2.minEnclosingCircle(contour)
-    stroke = _stroke_width(region)
-    return Circle(
-        center=Point(x=left + float(center_x), y=top + float(center_y)),
-        radius=max(1.0, float(radius) - stroke / 2),
-    )
-
-
-def _refine_rectangle(
+def _refine_shape(
     mask: np.ndarray,
     box: tuple[float, float, float, float],
     config: DetectorConfig,
-) -> Rectangle | None:
-    """Fit and square a rectangle contour inside a model box."""
+) -> Circle | Rectangle | None:
+    """Verify and measure the largest contour inside a model box."""
     cropped = _roi(mask, box)
     if cropped is None:
         return None
@@ -593,8 +628,17 @@ def _refine_rectangle(
     if not contours:
         return None
     contour = max(contours, key=cv2.contourArea)
-    (center_x, center_y), (width, height), angle = cv2.minAreaRect(contour)
+    kind = _contour_kind(contour)
     stroke = _stroke_width(region)
+    if kind == "circle":
+        (center_x, center_y), radius = cv2.minEnclosingCircle(contour)
+        return Circle(
+            center=Point(x=left + float(center_x), y=top + float(center_y)),
+            radius=max(1.0, float(radius) - stroke / 2),
+        )
+    if kind != "rectangle":
+        return None
+    (center_x, center_y), (width, height), angle = cv2.minAreaRect(contour)
     width, height, angle = _snap_rect_angle(
         width, height, angle, config.snap_angle_deg
     )
@@ -763,6 +807,19 @@ def _snap_line_vertices(
     ]
 
 
+def _same_circle(first: Circle, second: Circle) -> bool:
+    """Check whether two measured circles represent the same contour."""
+    tolerance = max(8.0, 0.05 * min(first.radius, second.radius))
+    return (
+        math.hypot(
+            first.center.x - second.center.x,
+            first.center.y - second.center.y,
+        )
+        <= tolerance
+        and abs(first.radius - second.radius) <= tolerance
+    )
+
+
 def _detect_hybrid(
     image: np.ndarray, config: DetectorConfig, net: cv2.dnn_Net
 ) -> TechnicalDrawing:
@@ -784,25 +841,37 @@ def _detect_hybrid(
     circles: list[Circle] = []
     lines: list[LineSegment] = []
 
-    for class_id, x, y, box_width, box_height in _predict_boxes(image, net):
+    detections = _predict_boxes(image, net)
+    for class_id, x, y, box_width, box_height in detections:
         box = (
             x * scale_x,
             y * scale_y,
             box_width * scale_x,
             box_height * scale_y,
         )
-        if class_id == 0:
-            circle = _refine_circle(mask, box)
-            if circle is not None:
-                circles.append(circle)
-        elif class_id == 1:
-            rectangle = _refine_rectangle(mask, box, config)
-            if rectangle is not None:
-                rectangles.append(rectangle)
+        if class_id in (0, 1):
+            shape = _refine_shape(mask, box, config)
+            if isinstance(shape, Circle):
+                if not any(_same_circle(shape, known) for known in circles):
+                    circles.append(shape)
+            elif isinstance(shape, Rectangle):
+                rectangles.append(shape)
         else:
             line = _refine_line(mask, box, circles, 0.05 * width)
             if line is not None:
                 lines.append(line)
+
+    large_circle = _detect_large_circle(mask)
+    if large_circle is not None:
+        circle, perimeter_mask = large_circle
+        if not any(_same_circle(circle, known) for known in circles):
+            circles.append(circle)
+        residual = cv2.bitwise_and(mask, cv2.bitwise_not(perimeter_mask))
+        lines.extend(
+            _detect_lines(
+                residual, _stroke_width(residual), 0.05 * width
+            )
+        )
 
     lines = [
         line
