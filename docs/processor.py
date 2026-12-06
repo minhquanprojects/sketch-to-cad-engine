@@ -17,7 +17,7 @@ from .models import Circle, LineSegment, Point, Rectangle, TechnicalDrawing
 
 _CONF_THRESHOLD = 0.25
 _NMS_THRESHOLD = 0.40
-_CIRCLE_DUPLICATE_DISTANCE_RATIO = 0.2
+_CIRCLE_DUPLICATE_DISTANCE_RATIO = 0.15
 _MAX_BACKGROUND_NOISE = 30.0
 _MIN_MARK_AREA = 4
 
@@ -56,7 +56,8 @@ def load_image(path: str | Path) -> np.ndarray:
 def _enhance_image(image: np.ndarray) -> np.ndarray:
     """Normalize paper illumination and stretch pencil-mark contrast."""
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    background = cv2.GaussianBlur(gray, (51, 51), 0)
+    kernel_size = max(31, min(101, (min(gray.shape) // 18) | 1))
+    background = cv2.GaussianBlur(gray, (kernel_size, kernel_size), 0)
     normalized = cv2.divide(gray, np.maximum(background, 1), scale=255)
     darkness = np.maximum(255.0 - normalized.astype(np.float32), 0)
     high_noise_floor = float(np.percentile(darkness, 99.5))
@@ -94,7 +95,15 @@ def preprocess(image: np.ndarray, config: DetectorConfig) -> np.ndarray:
     """Return a binary mask (ink = 255) of the sketch."""
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-    block = max(31, (max(gray.shape) // 20) | 1)  # must be odd
+    if min(gray.shape) < 3:
+        _, binary = cv2.threshold(
+            blurred, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU
+        )
+        return binary
+    max_block = min(gray.shape)
+    if max_block % 2 == 0:
+        max_block -= 1
+    block = min(max_block, max(31, (max(gray.shape) // 20) | 1))
     binary = cv2.adaptiveThreshold(
         blurred,
         255,
@@ -103,7 +112,7 @@ def preprocess(image: np.ndarray, config: DetectorConfig) -> np.ndarray:
         block,
         config.threshold_offset,
     )
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     return cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
 
 
@@ -116,41 +125,206 @@ def _stroke_width(mask: np.ndarray) -> float:
     return max(1.0, 2.0 * cv2.countNonZero(mask) / perimeter)
 
 
-def _contour_kind(contour: np.ndarray) -> str | None:
-    """Classify a contour using roundness, extent, and corner geometry."""
+def _fit_circle(contour: np.ndarray) -> tuple[float, float, float, float] | None:
+    """Fit a least-squares circle and return centre, radius, and radial error."""
+    points = contour.reshape(-1, 2).astype(np.float64)
+    if len(points) < 8:
+        return None
+    x_values, y_values = points.T
+    matrix = np.column_stack(
+        (2 * x_values, 2 * y_values, np.ones_like(x_values))
+    )
+    target = x_values**2 + y_values**2
+    solution, _, rank, _ = np.linalg.lstsq(matrix, target, rcond=None)
+    if rank < 3:
+        return None
+    center_x, center_y, constant = solution
+    radius_squared = constant + center_x**2 + center_y**2
+    if radius_squared <= 0:
+        return None
+    radius = float(math.sqrt(radius_squared))
+    distances = np.hypot(x_values - center_x, y_values - center_y)
+    radial_error = float(np.std(distances) / radius)
+    return float(center_x), float(center_y), radius, radial_error
+
+
+def _circle_coverage(
+    mask: np.ndarray, center_x: float, center_y: float, radius: float
+) -> tuple[int, int]:
+    """Count occupied ten-degree arcs and the longest empty arc run."""
+    tolerance = max(4.0, 0.07 * radius)
+    left = max(0, int(math.floor(center_x - radius - tolerance)))
+    right = min(mask.shape[1], int(math.ceil(center_x + radius + tolerance + 1)))
+    top = max(0, int(math.floor(center_y - radius - tolerance)))
+    bottom = min(mask.shape[0], int(math.ceil(center_y + radius + tolerance + 1)))
+    region = mask[top:bottom, left:right]
+    ys, xs = np.nonzero(region)
+    dx = xs + left - center_x
+    dy = ys + top - center_y
+    distances = np.hypot(dx, dy)
+    in_ring = np.abs(distances - radius) <= tolerance
+    angles = np.mod(np.arctan2(dy[in_ring], dx[in_ring]), 2 * math.pi)
+    bins = np.minimum((angles * (36 / (2 * math.pi))).astype(int), 35)
+    occupied = np.bincount(bins, minlength=36) > 0
+    longest_gap = 0
+    current_gap = 0
+    for is_occupied in np.tile(occupied, 2):
+        current_gap = 0 if is_occupied else current_gap + 1
+        longest_gap = max(longest_gap, current_gap)
+    return int(np.count_nonzero(occupied)), min(longest_gap, 36)
+
+
+def _verify_circle(
+    mask: np.ndarray,
+    contour: np.ndarray,
+    offset: tuple[int, int],
+    image_shape: tuple[int, int],
+    stroke_adjustment: float = 0.0,
+) -> Circle | None:
+    """Accept only circles with uniform radii and near-complete angular support."""
+    fitted = _fit_circle(contour)
+    if fitted is None:
+        return None
+    center_x, center_y, radius, radial_error = fitted
+    min_radius = max(12.0, 0.02 * min(image_shape))
+    if radius < min_radius or radial_error > 0.08:
+        return None
+    occupied_arcs, longest_gap = _circle_coverage(
+        mask, center_x, center_y, radius
+    )
+    if occupied_arcs < 28 or longest_gap > 6:
+        return None
+    adjusted_radius = radius + stroke_adjustment
+    if adjusted_radius <= 0:
+        return None
+    return Circle(
+        center=Point(x=offset[0] + center_x, y=offset[1] + center_y),
+        radius=adjusted_radius,
+    )
+
+
+def _verify_box_circle(
+    mask: np.ndarray,
+    box: tuple[float, float, float, float],
+    image_shape: tuple[int, int],
+) -> Circle | None:
+    """Fit a circle near a model proposal centre when contours overlap."""
+    cropped = _roi(mask, box)
+    if cropped is None:
+        return None
+    region, left, top = cropped
+    _, _, box_width, box_height = box
+    center_x = box[0] + box_width / 2 - left
+    center_y = box[1] + box_height / 2 - top
+    expected_radius = (box_width + box_height) / 4
+    if expected_radius <= 0:
+        return None
+    ys, xs = np.nonzero(region)
+    distances = np.hypot(xs - center_x, ys - center_y)
+    tolerance = max(6.0, 0.12 * expected_radius)
+    selected = np.abs(distances - expected_radius) <= tolerance
+    points = np.column_stack((xs[selected], ys[selected])).astype(np.int32)
+    if len(points) < 20:
+        return None
+    contour = points.reshape(-1, 1, 2)
+    stroke = _stroke_width(region)
+    return _verify_circle(
+        region,
+        contour,
+        (left, top),
+        image_shape,
+        stroke_adjustment=-stroke / 2,
+    )
+
+
+def _verify_rectangle(
+    mask: np.ndarray,
+    contour: np.ndarray,
+    offset: tuple[int, int],
+    image_shape: tuple[int, int],
+) -> Rectangle | None:
+    """Accept a rectangle only when all four orthogonal edges have ink support."""
     area = cv2.contourArea(contour)
     perimeter = cv2.arcLength(contour, True)
     _, _, width, height = cv2.boundingRect(contour)
-    if area <= 0 or perimeter <= 0 or width <= 0 or height <= 0:
+    if (
+        area < 0.01 * image_shape[0] * image_shape[1]
+        or perimeter <= 0
+        or width <= 0
+        or height <= 0
+        or area / (width * height) < 0.82
+    ):
         return None
 
-    extent = area / (width * height)
-    aspect = width / height
-    circularity = 4 * math.pi * area / perimeter**2
-    approximation = cv2.approxPolyDP(contour, 0.03 * perimeter, True)
-    is_orthogonal_quad = False
-    if len(approximation) == 4:
-        vertices = approximation.reshape(-1, 2).astype(float)
-        edges = np.roll(vertices, -1, axis=0) - vertices
-        edge_lengths = np.linalg.norm(edges, axis=1)
-        if np.all(edge_lengths > 0):
-            cosines = np.sum(edges * np.roll(edges, -1, axis=0), axis=1)
-            cosines /= edge_lengths * np.roll(edge_lengths, -1)
-            is_orthogonal_quad = bool(
-                np.all(np.abs(cosines) <= math.sin(math.radians(15)))
-            )
-    if is_orthogonal_quad:
-        return "rectangle"
-    if circularity >= 0.72 or (
-        0.70 <= extent <= 0.84 and 0.85 <= aspect <= 1.18
-    ):
-        return "circle"
-    return None
+    hull = cv2.convexHull(contour)
+    approximation = cv2.approxPolyDP(hull, 0.02 * perimeter, True)
+    if len(approximation) != 4:
+        return None
+    vertices = approximation.reshape(-1, 2).astype(np.float32)
+    edges = np.roll(vertices, -1, axis=0) - vertices
+    lengths = np.linalg.norm(edges, axis=1)
+    if np.any(lengths == 0):
+        return None
+    cosines = np.sum(edges * np.roll(edges, -1, axis=0), axis=1)
+    cosines /= lengths * np.roll(lengths, -1)
+    if np.any(np.abs(cosines) > math.sin(math.radians(15))):
+        return None
+
+    supported_mask = cv2.dilate(
+        mask, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    )
+    for start, end in zip(vertices, np.roll(vertices, -1, axis=0)):
+        sample_count = max(2, int(math.ceil(np.linalg.norm(end - start))))
+        samples = np.linspace(start, end, sample_count).round().astype(int)
+        coverage = np.mean(
+            supported_mask[samples[:, 1], samples[:, 0]] > 0
+        )
+        if coverage < 0.65:
+            return None
+
+    (center_x, center_y), (rect_width, rect_height), angle = cv2.minAreaRect(
+        contour
+    )
+    rect_width, rect_height, angle = _snap_rect_angle(
+        rect_width, rect_height, angle, 7.0
+    )
+    return Rectangle(
+        center=Point(x=offset[0] + float(center_x), y=offset[1] + float(center_y)),
+        width=float(rect_width),
+        height=float(rect_height),
+        angle=float(angle),
+    )
 
 
-def _detect_circles(
-    mask: np.ndarray, min_size: float
-) -> tuple[list[Circle], np.ndarray]:
+def _verify_ring_candidate(
+    mask: np.ndarray,
+    center_x: float,
+    center_y: float,
+    radius: float,
+    image_shape: tuple[int, int],
+) -> Circle | None:
+    """Validate a proposed circle against the local stroke pixels."""
+    tolerance = max(6.0, 0.12 * radius)
+    left = max(0, int(math.floor(center_x - radius - tolerance)))
+    right = min(mask.shape[1], int(math.ceil(center_x + radius + tolerance + 1)))
+    top = max(0, int(math.floor(center_y - radius - tolerance)))
+    bottom = min(mask.shape[0], int(math.ceil(center_y + radius + tolerance + 1)))
+    region = mask[top:bottom, left:right]
+    ys, xs = np.nonzero(region)
+    distances = np.hypot(xs + left - center_x, ys + top - center_y)
+    selected = np.abs(distances - radius) <= tolerance
+    points = np.column_stack((xs[selected], ys[selected])).astype(np.int32)
+    if len(points) < 20:
+        return None
+    return _verify_circle(
+        region,
+        points.reshape(-1, 1, 2),
+        (left, top),
+        image_shape,
+    )
+
+
+def _detect_circles(mask: np.ndarray) -> tuple[list[Circle], np.ndarray]:
     """Find circular outer contours and return their perimeter mask."""
     contours, _ = cv2.findContours(
         mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
@@ -158,30 +332,62 @@ def _detect_circles(
     circle_mask = np.zeros_like(mask)
     circles: list[Circle] = []
     for contour in contours:
-        area = cv2.contourArea(contour)
-        perimeter = cv2.arcLength(contour, True)
-        if area <= 0 or perimeter <= 0:
-            continue
         x, y, width, height = cv2.boundingRect(contour)
-        if min(width, height) < min_size or _contour_kind(contour) != "circle":
+        if min(width, height) < 2 * max(12.0, 0.02 * min(mask.shape)):
             continue
-
-        (cx, cy), radius = cv2.minEnclosingCircle(contour)
         local_mask = mask[y : y + height, x : x + width]
         stroke = _stroke_width(local_mask)
-        circles.append(
-            Circle(
-                center=Point(x=float(cx), y=float(cy)),
-                radius=max(1.0, float(radius) - stroke / 2),
-            )
+        circle = _verify_circle(
+            mask,
+            contour,
+            (0, 0),
+            mask.shape,
+            stroke_adjustment=-stroke / 2,
         )
+        if circle is None:
+            continue
+        if any(_same_circle(circle, known) for known in circles):
+            continue
+        circles.append(circle)
         cv2.circle(
             circle_mask,
-            (int(round(cx)), int(round(cy))),
-            int(round(radius)),
+            (int(round(circle.center.x)), int(round(circle.center.y))),
+            int(round(circle.radius)),
             255,
-            max(3, int(math.ceil(stroke * 2.8))),
+            max(6, int(math.ceil(0.06 * circle.radius))),
         )
+    min_radius = max(12, int(round(0.02 * min(mask.shape))))
+    hough_circles = cv2.HoughCircles(
+        mask,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=max(20, int(0.08 * min(mask.shape))),
+        param1=100,
+        param2=30,
+        minRadius=min_radius,
+        maxRadius=max(min_radius, min(mask.shape) // 2),
+    )
+    if hough_circles is not None:
+        for center_x, center_y, radius in hough_circles[0]:
+            circle = _verify_ring_candidate(
+                mask,
+                float(center_x),
+                float(center_y),
+                float(radius),
+                mask.shape,
+            )
+            if circle is None or any(
+                _same_circle(circle, known) for known in circles
+            ):
+                continue
+            circles.append(circle)
+            cv2.circle(
+                circle_mask,
+                (int(round(circle.center.x)), int(round(circle.center.y))),
+                int(round(circle.radius)),
+                255,
+                max(6, int(math.ceil(0.06 * circle.radius))),
+            )
     return circles, circle_mask
 
 
@@ -195,25 +401,26 @@ def _detect_large_circle(
     min_diameter = 0.6 * min(mask.shape[:2])
     for contour in sorted(contours, key=cv2.contourArea, reverse=True):
         x, y, width, height = cv2.boundingRect(contour)
-        if (
-            min(width, height) < min_diameter
-            or _contour_kind(contour) != "circle"
-        ):
+        if min(width, height) < min_diameter:
             continue
-        (center_x, center_y), outer_radius = cv2.minEnclosingCircle(contour)
         local_mask = mask[y : y + height, x : x + width]
         stroke = _stroke_width(local_mask)
-        circle = Circle(
-            center=Point(x=float(center_x), y=float(center_y)),
-            radius=max(1.0, float(outer_radius) - stroke / 2),
+        circle = _verify_circle(
+            mask,
+            contour,
+            (0, 0),
+            mask.shape,
+            stroke_adjustment=-stroke / 2,
         )
+        if circle is None:
+            continue
         perimeter_mask = np.zeros_like(mask)
         cv2.circle(
             perimeter_mask,
-            (int(round(center_x)), int(round(center_y))),
-            int(round(outer_radius)),
+            (int(round(circle.center.x)), int(round(circle.center.y))),
+            int(round(circle.radius)),
             255,
-            max(5, int(math.ceil(stroke * 2.8))),
+            max(6, int(math.ceil(0.06 * circle.radius))),
         )
         return circle, perimeter_mask
     return None
@@ -238,7 +445,7 @@ def snap_line(line: LineSegment, tolerance_deg: float = 10.0) -> LineSegment:
     """Make a nearly horizontal or vertical segment exactly so."""
     dx = line.end.x - line.start.x
     dy = line.end.y - line.start.y
-    angle = math.degrees(math.atan2(abs(dy), abs(dx)))  # 0..90
+    angle = math.degrees(math.atan2(abs(dy), abs(dx)))
     if angle < tolerance_deg:
         y = (line.start.y + line.end.y) / 2
         return LineSegment(
@@ -275,8 +482,7 @@ def _try_merge(
     ]
     direction = ends[1] - ends[0]
     cos_between = abs(direction @ axis) / max(np.linalg.norm(direction), 1e-9)
-    # Very short fragments have unreliable angles; rely on offset for those.
-    if short.length > 3 * offset_tol and cos_between < math.cos(math.radians(8)):
+    if short.length > 3 * offset_tol and cos_between < math.cos(math.radians(5)):
         return None
     if any(abs(e @ normal) > offset_tol for e in ends):
         return None
@@ -307,6 +513,56 @@ def _merge_segments(
     return merged
 
 
+def _discard_duplicate_subsegments(
+    segments: list[LineSegment], tolerance: float = 8.0
+) -> list[LineSegment]:
+    """Drop short noisy fragments already covered by a longer aligned stroke."""
+    ordered = sorted(segments, key=lambda segment: segment.length, reverse=True)
+    retained: list[LineSegment] = []
+    for candidate in ordered:
+        candidate_start = np.array([candidate.start.x, candidate.start.y])
+        candidate_end = np.array([candidate.end.x, candidate.end.y])
+        candidate_axis = candidate_end - candidate_start
+        candidate_length = np.linalg.norm(candidate_axis)
+        duplicate = False
+        for known in retained:
+            if candidate.length > max(80.0, 0.2 * known.length):
+                continue
+            known_start = np.array([known.start.x, known.start.y])
+            known_end = np.array([known.end.x, known.end.y])
+            known_axis = known_end - known_start
+            known_length = np.linalg.norm(known_axis)
+            known_axis /= known_length
+            direction_cosine = abs(candidate_axis @ known_axis) / max(
+                candidate_length, 1e-9
+            )
+            if direction_cosine < math.cos(math.radians(10)):
+                continue
+            normal = np.array([-known_axis[1], known_axis[0]])
+            if max(
+                abs((candidate_start - known_start) @ normal),
+                abs((candidate_end - known_start) @ normal),
+            ) > tolerance:
+                continue
+            projections = sorted(
+                (
+                    (candidate_start - known_start) @ known_axis,
+                    (candidate_end - known_start) @ known_axis,
+                )
+            )
+            overlap = max(
+                0.0,
+                min(projections[1], known_length)
+                - max(projections[0], 0.0),
+            )
+            if overlap >= 0.75 * candidate_length:
+                duplicate = True
+                break
+        if not duplicate:
+            retained.append(candidate)
+    return retained
+
+
 def _detect_lines(
     mask: np.ndarray, stroke: float, min_length: float
 ) -> list[LineSegment]:
@@ -329,14 +585,12 @@ def _detect_lines(
         across = (points - origin) @ np.array([-vy, vx])
         length = float(along.max() - along.min())
         if np.abs(across).max() <= max(2.0 * stroke, 0.025 * length):
-            # A single straight stroke: use the whole blob.
             segments.append(
                 _segment(
                     origin + axis * along.min(), origin + axis * along.max()
                 )
             )
             continue
-        # Joined strokes (L, T, X ...): fall back to a Hough transform.
         blob = np.where(labels == label, 255, 0).astype(np.uint8)
         found = cv2.HoughLinesP(
             blob,
@@ -350,47 +604,31 @@ def _detect_lines(
             continue
         raw = [_segment(r[:2], r[2:]) for r in found.reshape(-1, 4)]
         segments.extend(
-            _merge_segments(raw, 2.0 * stroke, max(25.0, 8.0 * stroke))
+            _merge_segments(raw, 2.0 * stroke, min(20.0, 8.0 * stroke))
         )
     return [s for s in segments if s.length >= min_length]
 
 
 def _classify_hole(
-    contour: np.ndarray, stroke: float, config: DetectorConfig
-) -> Rectangle | Circle | np.ndarray | None:
-    """Classify the inner boundary of a closed stroke.
-
-    Returns a Rectangle, a Circle, an array of polygon vertices, or None when
-    the region is too irregular to interpret.
-    """
-    hull = cv2.convexHull(contour)
-    area = cv2.contourArea(hull)
-    perimeter = cv2.arcLength(hull, True)
-    if area <= 0 or perimeter <= 0:
-        return None
-    solidity = cv2.contourArea(contour) / area
-    (cx, cy), (w, h), angle = cv2.minAreaRect(hull)
-    kind = _contour_kind(hull)
-
-    if kind == "rectangle" and solidity > 0.9:
-        w, h, angle = _snap_rect_angle(w, h, angle, config.snap_angle_deg)
+    contour: np.ndarray,
+    stroke: float,
+    mask: np.ndarray,
+    image_shape: tuple[int, int],
+) -> Rectangle | Circle | None:
+    """Classify a closed inner boundary using the geometric invariants."""
+    circle = _verify_circle(
+        mask, contour, (0, 0), image_shape, stroke_adjustment=stroke / 2
+    )
+    if circle is not None:
+        return circle
+    rectangle = _verify_rectangle(mask, contour, (0, 0), image_shape)
+    if rectangle is not None:
         return Rectangle(
-            center=Point(x=cx, y=cy),
-            width=w + stroke,
-            height=h + stroke,
-            angle=angle,
+            center=rectangle.center,
+            width=rectangle.width + stroke,
+            height=rectangle.height + stroke,
+            angle=rectangle.angle,
         )
-
-    if kind == "circle" and solidity > 0.9:
-        moments = cv2.moments(hull)
-        return Circle(
-            center=Point(
-                x=moments["m10"] / moments["m00"],
-                y=moments["m01"] / moments["m00"],
-            ),
-            radius=math.sqrt(area / math.pi) + stroke / 2,
-        )
-
     return None
 
 
@@ -410,7 +648,52 @@ def detect(
     Raises:
         ValueError: If ``image`` is empty or not ``uint8``.
     """
-    config = config or DetectorConfig()
+    return _detect_opencv(image, config or DetectorConfig())
+
+
+def _draw_stages_geometry(
+    image: np.ndarray,
+    lines: list[LineSegment],
+    rectangles: list[Rectangle],
+    circles: list[Circle],
+) -> np.ndarray:
+    """Render detected geometry over an image for pipeline inspection."""
+    overlay = image.copy()
+    for circle in circles:
+        cv2.circle(
+            overlay,
+            (int(round(circle.center.x)), int(round(circle.center.y))),
+            int(round(circle.radius)),
+            (0, 180, 255),
+            2,
+        )
+    for rectangle in rectangles:
+        corners = np.array(
+            [
+                [round(point.x), round(point.y)]
+                for point in rectangle.corners()
+            ],
+            dtype=np.int32,
+        )
+        cv2.polylines(overlay, [corners], True, (255, 0, 255), 2)
+    for line in lines:
+        cv2.line(
+            overlay,
+            (int(round(line.start.x)), int(round(line.start.y))),
+            (int(round(line.end.x)), int(round(line.end.y))),
+            (0, 200, 0),
+            2,
+        )
+    return overlay
+
+
+def _detect_opencv(
+    image: np.ndarray,
+    config: DetectorConfig,
+    stages: dict[str, np.ndarray] | None = None,
+    include_lines: bool = True,
+) -> TechnicalDrawing:
+    """Run the geometric detector using OpenCV proposals only."""
     if image is None or image.size == 0 or image.dtype != np.uint8:
         raise ValueError("Expected a non-empty uint8 image.")
 
@@ -421,11 +704,15 @@ def detect(
         )
     image = _enhance_image(image)
     height, width = image.shape[:2]
+    if stages is not None:
+        stages["01_enhanced"] = image.copy()
     min_size = config.min_size_ratio * math.hypot(width, height)
-    line_min_length = min_size * 1.1
+    line_min_length = max(20.0, 0.045 * min(width, height))
 
     binary = preprocess(image, config)
-    circles, circle_mask = _detect_circles(binary, min_size)
+    if stages is not None:
+        stages["02_binary_mask"] = binary.copy()
+    circles, circle_mask = _detect_circles(binary)
     binary = cv2.bitwise_and(binary, cv2.bitwise_not(circle_mask))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
 
@@ -435,7 +722,7 @@ def detect(
     for label in range(1, count):
         x, y, w, h = stats[label, :4]
         if math.hypot(w, h) < min_size:
-            continue  # speckle noise
+            continue
         pad = 4
         mask = np.zeros((h + 2 * pad, w + 2 * pad), np.uint8)
         mask[pad : pad + h, pad : pad + w][
@@ -449,15 +736,16 @@ def detect(
             mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE
         )
         for contour, info in zip(contours, hierarchy[0]):
-            if info[3] < 0:  # outer boundary, not a hole
+            if info[3] < 0:
                 continue
             _, _, hole_w, hole_h = cv2.boundingRect(contour)
             if min(hole_w, hole_h) < min_size / 2:
                 continue
-            shape = _classify_hole(contour, stroke, config)
+            shape = _classify_hole(
+                contour, stroke, mask, (height, width)
+            )
             if shape is None:
                 continue
-            # Erase this shape's stroke so it is not detected again as lines.
             erase = max(2, int(math.ceil(stroke * 3.0)))
             cv2.drawContours(residual, [contour], -1, 0, erase)
             if isinstance(shape, Rectangle):
@@ -481,29 +769,52 @@ def detect(
                     for known in circles
                 ):
                     circles.append(local_circle)
-            else:
-                vertices = shape + offset
-                lines.extend(
-                    _segment(p, q)
-                    for p, q in zip(vertices, np.roll(vertices, -1, axis=0))
+
+        if include_lines:
+            for line in _detect_lines(residual, stroke, line_min_length):
+                lines.append(
+                    _segment(
+                        np.array([line.start.x, line.start.y]) + offset,
+                        np.array([line.end.x, line.end.y]) + offset,
+                    )
                 )
 
-        for line in _detect_lines(residual, stroke, line_min_length):
-            lines.append(
-                _segment(
-                    np.array([line.start.x, line.start.y]) + offset,
-                    np.array([line.end.x, line.end.y]) + offset,
-                )
-            )
-
-    lines = _merge_segments(lines, 6.0, 45.0)
-    return TechnicalDrawing(
+    if stages is not None:
+        stages["05_line_candidates"] = _draw_stages_geometry(
+            image, lines, [], []
+        )
+    lines = _merge_segments(lines, 8.0, 20.0)
+    lines = _discard_duplicate_subsegments(
+        lines, max(8.0, 0.025 * min(width, height))
+    )
+    lines = _merge_segments(
+        [snap_line(line, min(6.0, config.snap_angle_deg)) for line in lines],
+        8.0,
+        20.0,
+    )
+    lines = _discard_duplicate_subsegments(
+        lines, max(8.0, 0.025 * min(width, height))
+    )
+    drawing = TechnicalDrawing(
         image_width=width,
         image_height=height,
-        lines=tuple(snap_line(s, config.snap_angle_deg) for s in lines),
+        lines=tuple(lines),
         rectangles=tuple(rectangles),
         circles=tuple(circles),
     )
+    if stages is not None:
+        stages["03_verified_shapes"] = _draw_stages_geometry(
+            image, [], rectangles, circles
+        )
+        line_mask = _build_line_mask(binary, circles, rectangles)
+        stages["04_line_mask"] = line_mask.copy()
+        stages["06_regularized_lines"] = _draw_stages_geometry(
+            image, list(drawing.lines), [], []
+        )
+        stages["07_result"] = _draw_stages_geometry(
+            image, list(drawing.lines), rectangles, circles
+        )
+    return drawing
 
 
 def _predict_boxes(
@@ -615,42 +926,47 @@ def _roi(
 def _refine_shape(
     mask: np.ndarray,
     box: tuple[float, float, float, float],
-    config: DetectorConfig,
+    class_id: int | None = None,
 ) -> Circle | Rectangle | None:
     """Verify and measure the largest contour inside a model box."""
     cropped = _roi(mask, box)
     if cropped is None:
         return None
     region, left, top = cropped
+    if class_id == 0:
+        circle = _verify_box_circle(mask, box, mask.shape[:2])
+        if circle is not None:
+            return circle
     contours, _ = cv2.findContours(
         region.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
     if not contours:
         return None
     contour = max(contours, key=cv2.contourArea)
-    kind = _contour_kind(contour)
     stroke = _stroke_width(region)
-    if kind == "circle":
-        (center_x, center_y), radius = cv2.minEnclosingCircle(contour)
-        return Circle(
-            center=Point(x=left + float(center_x), y=top + float(center_y)),
-            radius=max(1.0, float(radius) - stroke / 2),
-        )
-    if kind != "rectangle":
-        return None
-    (center_x, center_y), (width, height), angle = cv2.minAreaRect(contour)
-    width, height, angle = _snap_rect_angle(
-        width, height, angle, config.snap_angle_deg
+    circle = _verify_circle(
+        region,
+        contour,
+        (left, top),
+        mask.shape[:2],
+        stroke_adjustment=-stroke / 2,
     )
-    width -= stroke
-    height -= stroke
+    if circle is not None:
+        return circle
+    rectangle = _verify_rectangle(
+        region, contour, (left, top), mask.shape[:2]
+    )
+    if rectangle is None:
+        return _verify_box_circle(mask, box, mask.shape[:2])
+    width = rectangle.width - stroke
+    height = rectangle.height - stroke
     if width <= 0 or height <= 0:
         return None
     return Rectangle(
-        center=Point(x=left + float(center_x), y=top + float(center_y)),
+        center=rectangle.center,
         width=float(width),
         height=float(height),
-        angle=float(angle),
+        angle=rectangle.angle,
     )
 
 
@@ -660,7 +976,7 @@ def _refine_line(
     circles: list[Circle],
     min_length: float,
 ) -> LineSegment | None:
-    """Fit the dominant straight stroke inside a model box."""
+    """Extract the longest straight stroke inside a model box."""
     cropped = _roi(mask, box)
     if cropped is None:
         return None
@@ -671,29 +987,86 @@ def _refine_line(
             int(round(circle.center.x - left)),
             int(round(circle.center.y - top)),
         )
-        cv2.circle(region, center, int(round(circle.radius)), 0, 5)
-    contours, _ = cv2.findContours(
-        region.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+        cv2.circle(
+            region,
+            center,
+            int(round(circle.radius)),
+            0,
+            max(6, int(math.ceil(0.06 * circle.radius))),
+        )
+    if not cv2.countNonZero(region):
+        return None
+    found = cv2.HoughLinesP(
+        region,
+        1,
+        np.pi / 360,
+        threshold=max(8, int(min_length * 0.4)),
+        minLineLength=max(1, int(round(min_length))),
+        maxLineGap=20,
     )
-    if not contours:
+    if found is None:
         return None
-    contour = max(contours, key=cv2.contourArea)
-    points = contour.reshape(-1, 2).astype(np.float32)
-    if len(points) < 2:
-        return None
-    vx, vy, x0, y0 = cv2.fitLine(
-        points, cv2.DIST_L2, 0, 0.01, 0.01
-    ).ravel()
-    axis = np.array([vx, vy])
-    origin = np.array([x0, y0])
-    projections = (points - origin) @ axis
-    start = origin + axis * projections.min()
-    end = origin + axis * projections.max()
-    if np.linalg.norm(end - start) < min_length:
-        return None
-    return _segment(
-        start + np.array([left, top]), end + np.array([left, top])
+    segments = [
+        _segment(
+            np.array([x1 + left, y1 + top]),
+            np.array([x2 + left, y2 + top]),
+        )
+        for x1, y1, x2, y2 in found.reshape(-1, 4)
+    ]
+    merged = _merge_segments(segments, 8.0, 20.0)
+    valid = [segment for segment in merged if segment.length >= min_length]
+    return max(valid, key=lambda segment: segment.length, default=None)
+
+
+def _build_line_mask(
+    mask: np.ndarray,
+    circles: list[Circle],
+    rectangles: list[Rectangle],
+) -> np.ndarray:
+    """Remove validated closed-shape strokes before extracting line geometry."""
+    line_mask = mask.copy()
+    for circle in circles:
+        cv2.circle(
+            line_mask,
+            (int(round(circle.center.x)), int(round(circle.center.y))),
+            int(round(circle.radius)),
+            0,
+            max(6, int(math.ceil(0.06 * circle.radius))),
+        )
+    for rectangle in rectangles:
+        corners = rectangle.corners()
+        points = np.array(
+            [[round(point.x), round(point.y)] for point in corners],
+            dtype=np.int32,
+        )
+        cv2.polylines(line_mask, [points], True, 0, 5)
+    return line_mask
+
+
+def _hough_segments(
+    mask: np.ndarray,
+    min_length: float,
+    offset: tuple[int, int] = (0, 0),
+) -> list[LineSegment]:
+    """Find line segments in a mask and translate them to image coordinates."""
+    found = cv2.HoughLinesP(
+        mask,
+        1,
+        np.pi / 360,
+        threshold=max(12, int(min_length * 0.45)),
+        minLineLength=max(1, int(round(min_length))),
+        maxLineGap=20,
     )
+    if found is None:
+        return []
+    shift = np.asarray(offset)
+    return [
+        _segment(
+            np.asarray([x1, y1]) + shift,
+            np.asarray([x2, y2]) + shift,
+        )
+        for x1, y1, x2, y2 in found.reshape(-1, 4)
+    ]
 
 
 def _is_rectangle_edge(
@@ -809,24 +1182,44 @@ def _snap_line_vertices(
 
 def _same_circle(first: Circle, second: Circle) -> bool:
     """Check whether two measured circles represent the same contour."""
-    tolerance = max(8.0, 0.05 * min(first.radius, second.radius))
+    scale = max(first.radius, second.radius)
     return (
         math.hypot(
             first.center.x - second.center.x,
             first.center.y - second.center.y,
         )
-        <= tolerance
-        and abs(first.radius - second.radius) <= tolerance
+        < _CIRCLE_DUPLICATE_DISTANCE_RATIO * scale
+        and abs(first.radius - second.radius)
+        < _CIRCLE_DUPLICATE_DISTANCE_RATIO * scale
     )
 
 
+def _same_rectangle(first: Rectangle, second: Rectangle) -> bool:
+    """Check whether two rectangle candidates represent the same object."""
+    center_distance = math.hypot(
+        first.center.x - second.center.x,
+        first.center.y - second.center.y,
+    )
+    dimension_difference = max(
+        abs(first.width - second.width), abs(first.height - second.height)
+    )
+    tolerance = max(8.0, 0.04 * max(first.width, first.height))
+    return center_distance <= tolerance and dimension_difference <= tolerance
+
+
 def _detect_hybrid(
-    image: np.ndarray, config: DetectorConfig, net: cv2.dnn_Net
+    image: np.ndarray,
+    config: DetectorConfig,
+    net: cv2.dnn_Net,
+    stages: dict[str, np.ndarray] | None = None,
 ) -> TechnicalDrawing:
-    """Detect model-proposed shapes and refine them with OpenCV."""
+    """Combine global OpenCV proposals with model proposals and ROI refinement."""
     if image is None or image.size == 0 or image.dtype != np.uint8:
         raise ValueError("Expected a non-empty uint8 image.")
 
+    global_drawing = _detect_opencv(
+        image, config, stages, include_lines=False
+    )
     scale = config.max_side / max(image.shape[:2])
     if scale < 1:
         image = cv2.resize(
@@ -835,13 +1228,18 @@ def _detect_hybrid(
     image = _enhance_image(image)
     height, width = image.shape[:2]
     mask = preprocess(image, config)
+    if stages is not None:
+        stages["01_enhanced"] = image.copy()
+        stages["02_binary_mask"] = mask.copy()
     scale_x = width / 640
     scale_y = height / 640
-    rectangles: list[Rectangle] = []
-    circles: list[Circle] = []
+    rectangles = list(global_drawing.rectangles)
+    circles = list(global_drawing.circles)
     lines: list[LineSegment] = []
+    line_boxes: list[tuple[float, float, float, float]] = []
 
     detections = _predict_boxes(image, net)
+    candidate_overlay = image.copy()
     for class_id, x, y, box_width, box_height in detections:
         box = (
             x * scale_x,
@@ -849,44 +1247,103 @@ def _detect_hybrid(
             box_width * scale_x,
             box_height * scale_y,
         )
+        if stages is not None:
+            left = int(round(box[0]))
+            top = int(round(box[1]))
+            right = int(round(box[0] + box[2]))
+            bottom = int(round(box[1] + box[3]))
+            color = (0, 180, 255) if class_id == 0 else (
+                (255, 0, 255) if class_id == 1 else (0, 200, 0)
+            )
+            cv2.rectangle(candidate_overlay, (left, top), (right, bottom), color, 1)
         if class_id in (0, 1):
-            shape = _refine_shape(mask, box, config)
+            shape = _refine_shape(mask, box, class_id)
             if isinstance(shape, Circle):
                 if not any(_same_circle(shape, known) for known in circles):
                     circles.append(shape)
             elif isinstance(shape, Rectangle):
-                rectangles.append(shape)
+                if not any(
+                    _same_rectangle(shape, known) for known in rectangles
+                ):
+                    rectangles.append(shape)
         else:
-            line = _refine_line(mask, box, circles, 0.05 * width)
-            if line is not None:
-                lines.append(line)
+            line_boxes.append(box)
 
     large_circle = _detect_large_circle(mask)
     if large_circle is not None:
-        circle, perimeter_mask = large_circle
+        circle, _ = large_circle
         if not any(_same_circle(circle, known) for known in circles):
             circles.append(circle)
-        residual = cv2.bitwise_and(mask, cv2.bitwise_not(perimeter_mask))
-        lines.extend(
-            _detect_lines(
-                residual, _stroke_width(residual), 0.05 * width
-            )
+    line_min_length = max(20.0, 0.045 * min(width, height))
+    line_mask = _build_line_mask(mask, circles, rectangles)
+    if stages is not None:
+        stages["03_model_candidates"] = candidate_overlay
+        stages["03_verified_shapes"] = _draw_stages_geometry(
+            image, [], rectangles, circles
         )
+        stages["04_line_mask"] = line_mask.copy()
+    lines.extend(
+        _detect_lines(line_mask, _stroke_width(line_mask), line_min_length)
+    )
+    lines.extend(_hough_segments(line_mask, line_min_length))
+    for box in line_boxes:
+        line = _refine_line(line_mask, box, [], line_min_length)
+        if line is not None:
+            lines.append(line)
 
+    if stages is not None:
+        stages["05_line_candidates"] = _draw_stages_geometry(
+            image, lines, [], []
+        )
     lines = [
         line
-        for line in _merge_segments(lines, 6.0, 45.0)
+        for line in _merge_segments(lines, 8.0, 20.0)
         if not any(_is_rectangle_edge(line, rectangle) for rectangle in rectangles)
     ]
-    lines = _snap_line_vertices(
-        [snap_line(line, config.snap_angle_deg) for line in lines]
+    lines = [
+        snap_line(line, min(6.0, config.snap_angle_deg)) for line in lines
+    ]
+    lines = _merge_segments(lines, 8.0, 20.0)
+    lines = _discard_duplicate_subsegments(
+        lines, max(8.0, 0.025 * min(width, height))
     )
-    return TechnicalDrawing(
+    if stages is not None:
+        stages["06_regularized_lines"] = _draw_stages_geometry(
+            image, lines, [], []
+        )
+    lines = _snap_line_vertices(
+        lines, max(12.0, 0.025 * min(width, height))
+    )
+    drawing = TechnicalDrawing(
         image_width=width,
         image_height=height,
         lines=tuple(lines),
         rectangles=tuple(rectangles),
         circles=tuple(circles),
+    )
+    if stages is not None:
+        stages["05_line_candidates"] = _draw_stages_geometry(
+            image, lines, [], []
+        )
+        stages["07_result"] = _draw_stages_geometry(
+            image, lines, rectangles, circles
+        )
+    return drawing
+
+
+def _resolve_model_path(model_path: str | Path | None) -> Path:
+    """Resolve the requested ONNX model or the project defaults."""
+    if model_path is not None:
+        return Path(model_path)
+    module_dir = Path(__file__).resolve().parent
+    model_candidates = (
+        module_dir / "models" / "best.onnx",
+        module_dir.parent / "models" / "best.onnx",
+        module_dir.parent.parent / "models" / "best.onnx",
+    )
+    return next(
+        (candidate for candidate in model_candidates if candidate.is_file()),
+        model_candidates[-1],
     )
 
 
@@ -897,17 +1354,35 @@ def detect_file(
 ) -> TechnicalDrawing:
     """Load an image and use the ONNX detector when its model is available."""
     image = load_image(path)
-    module_dir = Path(__file__).resolve().parent
-    model_candidates = (
-        module_dir / "models" / "best.onnx",
-        module_dir.parent / "models" / "best.onnx",
-        module_dir.parent.parent / "models" / "best.onnx",
-    )
-    selected_model = Path(model_path) if model_path is not None else next(
-        (candidate for candidate in model_candidates if candidate.is_file()),
-        model_candidates[-1],
-    )
+    selected_model = _resolve_model_path(model_path)
     if not selected_model.is_file():
         return detect(image, config)
     net = cv2.dnn.readNetFromONNX(str(selected_model))
     return _detect_hybrid(image, config or DetectorConfig(), net)
+
+
+def debug_detect_file(
+    path: str | Path,
+    output_dir: str | Path,
+    config: DetectorConfig | None = None,
+    model_path: str | Path | None = None,
+) -> TechnicalDrawing:
+    """Run detection and write intermediate pipeline images as PNG files."""
+    image = load_image(path)
+    config = config or DetectorConfig()
+    selected_model = _resolve_model_path(model_path)
+    stages: dict[str, np.ndarray] = {}
+    if selected_model.is_file():
+        net = cv2.dnn.readNetFromONNX(str(selected_model))
+        drawing = _detect_hybrid(image, config, net, stages)
+    else:
+        drawing = _detect_opencv(image, config, stages)
+
+    destination = Path(output_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    for name, stage in stages.items():
+        encoded_ok, encoded = cv2.imencode(".png", stage)
+        if not encoded_ok:
+            raise OSError(f"Could not encode debug image: {name}")
+        encoded.tofile(str(destination / f"{name}.png"))
+    return drawing

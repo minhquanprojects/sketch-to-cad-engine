@@ -14,6 +14,7 @@ from sketch2cad.processor import (
     _predict_boxes,
     _refine_line,
     _snap_line_vertices,
+    debug_detect_file,
     detect,
     detect_file,
     snap_line,
@@ -51,7 +52,7 @@ def sketch() -> np.ndarray:
     angles = np.linspace(0, 2 * np.pi, 40, endpoint=False)
     circle = [(850 + 150 * np.cos(a), 280 + 150 * np.sin(a)) for a in angles]
     _stroke(image, circle, rng, True)
-    _stroke(image, [(150, 650), (900, 690)], rng)  # about 3 degrees
+    _stroke(image, [(150, 650), (900, 690)], rng)
     return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
 
 
@@ -196,6 +197,106 @@ def test_hybrid_finds_large_circle_and_crossing_diameters(
     assert len(fallback.circles) == 1
     assert not fallback.rectangles
     assert len(fallback.lines) == 2
+
+
+def test_open_half_circle_is_not_accepted_as_circle():
+    image = np.full((700, 900), 255, dtype=np.uint8)
+    cv2.ellipse(image, (450, 350), (180, 180), 0, 0, 180, 30, 5)
+
+    drawing = detect(cv2.cvtColor(image, cv2.COLOR_GRAY2BGR))
+
+    assert not drawing.circles
+
+
+def test_model_circle_proposal_rejects_open_half_circle(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "open_arc.png"
+    model = tmp_path / "best.onnx"
+    model.touch()
+    image = np.full((900, 900, 3), 255, dtype=np.uint8)
+    cv2.ellipse(image, (450, 450), (180, 180), 0, 0, 180, (25, 25, 25), 5)
+    cv2.imwrite(str(source), image)
+    output = np.zeros((1, 7, 8400), dtype=np.float32)
+    output[0, :4, 0] = (320, 320, 260, 260)
+    output[0, 4, 0] = 0.95
+
+    class FakeNet:
+        def setInput(self, blob):
+            self.blob = blob
+
+        def forward(self):
+            return output
+
+    monkeypatch.setattr(cv2.dnn, "readNetFromONNX", lambda _: FakeNet())
+    drawing = detect_file(source, model_path=model)
+
+    assert not drawing.circles
+
+
+def test_intersecting_circles_and_skew_quadrilateral(tmp_path, monkeypatch):
+    source = tmp_path / "intersections.png"
+    model = tmp_path / "best.onnx"
+    model.touch()
+    image = np.full((900, 1200, 3), 255, dtype=np.uint8)
+    cv2.circle(image, (190, 300), 100, (25, 25, 25), 5)
+    cv2.circle(image, (330, 300), 100, (25, 25, 25), 5)
+    quad = np.array(
+        [[550, 200], [1000, 250], [820, 650], [580, 600]], dtype=np.int32
+    )
+    cv2.polylines(image, [quad], True, (25, 25, 25), 5)
+    cv2.imwrite(str(source), image)
+
+    output = np.zeros((1, 7, 8400), dtype=np.float32)
+    boxes = [
+        (0, (190 * 640 / 1200, 300 * 640 / 900, 200 * 640 / 1200, 200 * 640 / 900)),
+        (0, (330 * 640 / 1200, 300 * 640 / 900, 200 * 640 / 1200, 200 * 640 / 900)),
+        (1, (775 * 640 / 1200, 425 * 640 / 900, 450 * 640 / 1200, 450 * 640 / 900)),
+    ]
+    for index, (class_id, box) in enumerate(boxes):
+        output[0, :4, index] = box
+        output[0, 4 + class_id, index] = 0.95
+
+    class FakeNet:
+        def setInput(self, blob):
+            self.blob = blob
+
+        def forward(self):
+            return output
+
+    monkeypatch.setattr(cv2.dnn, "readNetFromONNX", lambda _: FakeNet())
+    drawing = detect_file(source, model_path=model)
+
+    assert len(drawing.circles) == 2
+    assert not drawing.rectangles
+    assert len(drawing.lines) == 4
+
+
+def test_debug_detect_file_writes_pipeline_stages(tmp_path):
+    source = tmp_path / "debug.png"
+    image = np.full((400, 500, 3), 255, dtype=np.uint8)
+    cv2.line(image, (50, 200), (450, 205), (20, 20, 20), 4)
+    cv2.imwrite(str(source), image)
+
+    drawing = debug_detect_file(source, tmp_path / "stages")
+
+    assert len(drawing.lines) == 1
+    assert (tmp_path / "stages" / "01_enhanced.png").is_file()
+    assert (tmp_path / "stages" / "02_binary_mask.png").is_file()
+    assert (tmp_path / "stages" / "04_line_mask.png").is_file()
+    assert (tmp_path / "stages" / "07_result.png").is_file()
+
+
+def test_line_through_circle_remains_a_line():
+    image = np.full((700, 900, 3), 255, dtype=np.uint8)
+    cv2.circle(image, (450, 350), 150, (25, 25, 25), 5)
+    cv2.line(image, (150, 350), (750, 350), (25, 25, 25), 5)
+
+    drawing = detect(image)
+
+    assert len(drawing.circles) == 1
+    assert len(drawing.lines) == 1
+    assert drawing.lines[0].start.y == drawing.lines[0].end.y
 
 
 def test_detect_file_uses_onnx_and_refines_detections(sketch, tmp_path, monkeypatch):
