@@ -203,40 +203,6 @@ def _verify_circle(
     )
 
 
-def _verify_box_circle(
-    mask: np.ndarray,
-    box: tuple[float, float, float, float],
-    image_shape: tuple[int, int],
-) -> Circle | None:
-    """Fit a circle near a model proposal centre when contours overlap."""
-    cropped = _roi(mask, box)
-    if cropped is None:
-        return None
-    region, left, top = cropped
-    _, _, box_width, box_height = box
-    center_x = box[0] + box_width / 2 - left
-    center_y = box[1] + box_height / 2 - top
-    expected_radius = (box_width + box_height) / 4
-    if expected_radius <= 0:
-        return None
-    ys, xs = np.nonzero(region)
-    distances = np.hypot(xs - center_x, ys - center_y)
-    tolerance = max(6.0, 0.12 * expected_radius)
-    selected = np.abs(distances - expected_radius) <= tolerance
-    points = np.column_stack((xs[selected], ys[selected])).astype(np.int32)
-    if len(points) < 20:
-        return None
-    contour = points.reshape(-1, 1, 2)
-    stroke = _stroke_width(region)
-    return _verify_circle(
-        region,
-        contour,
-        (left, top),
-        image_shape,
-        stroke_adjustment=-stroke / 2,
-    )
-
-
 def _verify_rectangle(
     mask: np.ndarray,
     contour: np.ndarray,
@@ -389,41 +355,6 @@ def _detect_circles(mask: np.ndarray) -> tuple[list[Circle], np.ndarray]:
                 max(6, int(math.ceil(0.06 * circle.radius))),
             )
     return circles, circle_mask
-
-
-def _detect_large_circle(
-    mask: np.ndarray,
-) -> tuple[Circle, np.ndarray] | None:
-    """Find a near-frame-size circular contour and its perimeter mask."""
-    contours, _ = cv2.findContours(
-        mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
-    )
-    min_diameter = 0.6 * min(mask.shape[:2])
-    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
-        x, y, width, height = cv2.boundingRect(contour)
-        if min(width, height) < min_diameter:
-            continue
-        local_mask = mask[y : y + height, x : x + width]
-        stroke = _stroke_width(local_mask)
-        circle = _verify_circle(
-            mask,
-            contour,
-            (0, 0),
-            mask.shape,
-            stroke_adjustment=-stroke / 2,
-        )
-        if circle is None:
-            continue
-        perimeter_mask = np.zeros_like(mask)
-        cv2.circle(
-            perimeter_mask,
-            (int(round(circle.center.x)), int(round(circle.center.y))),
-            int(round(circle.radius)),
-            255,
-            max(6, int(math.ceil(0.06 * circle.radius))),
-        )
-        return circle, perimeter_mask
-    return None
 
 
 def _snap_rect_angle(
@@ -923,20 +854,106 @@ def _roi(
     return mask[top:bottom, left:right], left, top
 
 
+def _refine_yolo_circle(
+    mask: np.ndarray,
+    box: tuple[float, float, float, float],
+) -> Circle | None:
+    """Measure one model-proposed circle by scanning outward from its box centre."""
+    cropped = _roi(mask, box)
+    if cropped is None:
+        return None
+    region, left, top = cropped
+    _, _, box_width, box_height = box
+    center_x = box[0] + box_width / 2 - left
+    center_y = box[1] + box_height / 2 - top
+    max_radius = min(box_width, box_height) / 2
+    if max_radius < 12:
+        return None
+
+    sample_radii = np.arange(0, max_radius + 0.5, 0.5)
+    radial_edges: list[float] = []
+    for angle in np.linspace(0, 2 * math.pi, 180, endpoint=False):
+        x_samples = np.rint(center_x + sample_radii * math.cos(angle)).astype(int)
+        y_samples = np.rint(center_y + sample_radii * math.sin(angle)).astype(int)
+        valid = (
+            (x_samples >= 0)
+            & (x_samples < region.shape[1])
+            & (y_samples >= 0)
+            & (y_samples < region.shape[0])
+        )
+        hit_indices = np.flatnonzero(
+            valid & (region[y_samples.clip(0, region.shape[0] - 1),
+                            x_samples.clip(0, region.shape[1] - 1)] > 0)
+        )
+        if not len(hit_indices):
+            continue
+        clusters = np.split(
+            hit_indices, np.flatnonzero(np.diff(hit_indices) > 2) + 1
+        )
+        outer_cluster = clusters[-1]
+        radial_edges.append(
+            float(
+                (sample_radii[outer_cluster[0]]
+                 + sample_radii[outer_cluster[-1]])
+                / 2
+            )
+        )
+
+    min_observations = 18
+    if len(radial_edges) < min_observations:
+        return None
+    radius = float(np.median(radial_edges))
+    tolerance = max(4.0, 0.06 * radius)
+    inlier_radii = [
+        value for value in radial_edges if abs(value - radius) <= tolerance
+    ]
+    if len(inlier_radii) < min_observations:
+        return None
+    radius = float(np.median(inlier_radii))
+
+    ys, xs = np.nonzero(region)
+    distances = np.hypot(xs - center_x, ys - center_y)
+    ring_tolerance = max(4.0, 0.05 * radius)
+    ring_points = np.column_stack(
+        (xs[np.abs(distances - radius) <= ring_tolerance],
+         ys[np.abs(distances - radius) <= ring_tolerance])
+    )
+    fitted = (
+        _fit_circle(ring_points.reshape(-1, 1, 2))
+        if len(ring_points) >= 20
+        else None
+    )
+    if fitted is not None:
+        fitted_x, fitted_y, fitted_radius, radial_error = fitted
+        center_shift = math.hypot(fitted_x - center_x, fitted_y - center_y)
+        if (
+            radial_error <= 0.08
+            and center_shift <= max(12.0, 0.15 * radius)
+        ):
+            center_x = fitted_x
+            center_y = fitted_y
+            radius = fitted_radius
+
+    if radius < max(12.0, 0.02 * min(mask.shape)):
+        return None
+    return Circle(
+        center=Point(x=left + center_x, y=top + center_y),
+        radius=radius,
+    )
+
+
 def _refine_shape(
     mask: np.ndarray,
     box: tuple[float, float, float, float],
     class_id: int | None = None,
 ) -> Circle | Rectangle | None:
-    """Verify and measure the largest contour inside a model box."""
+    """Measure a circle or rectangle inside the matching model box."""
+    if class_id == 0:
+        return _refine_yolo_circle(mask, box)
     cropped = _roi(mask, box)
     if cropped is None:
         return None
     region, left, top = cropped
-    if class_id == 0:
-        circle = _verify_box_circle(mask, box, mask.shape[:2])
-        if circle is not None:
-            return circle
     contours, _ = cv2.findContours(
         region.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
@@ -944,20 +961,11 @@ def _refine_shape(
         return None
     contour = max(contours, key=cv2.contourArea)
     stroke = _stroke_width(region)
-    circle = _verify_circle(
-        region,
-        contour,
-        (left, top),
-        mask.shape[:2],
-        stroke_adjustment=-stroke / 2,
-    )
-    if circle is not None:
-        return circle
     rectangle = _verify_rectangle(
         region, contour, (left, top), mask.shape[:2]
     )
     if rectangle is None:
-        return _verify_box_circle(mask, box, mask.shape[:2])
+        return None
     width = rectangle.width - stroke
     height = rectangle.height - stroke
     if width <= 0 or height <= 0:
@@ -992,7 +1000,7 @@ def _refine_line(
             center,
             int(round(circle.radius)),
             0,
-            max(6, int(math.ceil(0.06 * circle.radius))),
+            max(12, int(0.08 * circle.radius)),
         )
     if not cv2.countNonZero(region):
         return None
@@ -1031,7 +1039,7 @@ def _build_line_mask(
             (int(round(circle.center.x)), int(round(circle.center.y))),
             int(round(circle.radius)),
             0,
-            max(6, int(math.ceil(0.06 * circle.radius))),
+            max(12, int(0.08 * circle.radius)),
         )
     for rectangle in rectangles:
         corners = rectangle.corners()
@@ -1194,32 +1202,16 @@ def _same_circle(first: Circle, second: Circle) -> bool:
     )
 
 
-def _same_rectangle(first: Rectangle, second: Rectangle) -> bool:
-    """Check whether two rectangle candidates represent the same object."""
-    center_distance = math.hypot(
-        first.center.x - second.center.x,
-        first.center.y - second.center.y,
-    )
-    dimension_difference = max(
-        abs(first.width - second.width), abs(first.height - second.height)
-    )
-    tolerance = max(8.0, 0.04 * max(first.width, first.height))
-    return center_distance <= tolerance and dimension_difference <= tolerance
-
-
 def _detect_hybrid(
     image: np.ndarray,
     config: DetectorConfig,
     net: cv2.dnn_Net,
     stages: dict[str, np.ndarray] | None = None,
 ) -> TechnicalDrawing:
-    """Combine global OpenCV proposals with model proposals and ROI refinement."""
+    """Use model boxes for object proposals and OpenCV only for measurement."""
     if image is None or image.size == 0 or image.dtype != np.uint8:
         raise ValueError("Expected a non-empty uint8 image.")
 
-    global_drawing = _detect_opencv(
-        image, config, stages, include_lines=False
-    )
     scale = config.max_side / max(image.shape[:2])
     if scale < 1:
         image = cv2.resize(
@@ -1233,8 +1225,8 @@ def _detect_hybrid(
         stages["02_binary_mask"] = mask.copy()
     scale_x = width / 640
     scale_y = height / 640
-    rectangles = list(global_drawing.rectangles)
-    circles = list(global_drawing.circles)
+    rectangles: list[Rectangle] = []
+    circles: list[Circle] = []
     lines: list[LineSegment] = []
     line_boxes: list[tuple[float, float, float, float]] = []
 
@@ -1259,21 +1251,12 @@ def _detect_hybrid(
         if class_id in (0, 1):
             shape = _refine_shape(mask, box, class_id)
             if isinstance(shape, Circle):
-                if not any(_same_circle(shape, known) for known in circles):
-                    circles.append(shape)
+                circles.append(shape)
             elif isinstance(shape, Rectangle):
-                if not any(
-                    _same_rectangle(shape, known) for known in rectangles
-                ):
-                    rectangles.append(shape)
+                rectangles.append(shape)
         else:
             line_boxes.append(box)
 
-    large_circle = _detect_large_circle(mask)
-    if large_circle is not None:
-        circle, _ = large_circle
-        if not any(_same_circle(circle, known) for known in circles):
-            circles.append(circle)
     line_min_length = max(20.0, 0.045 * min(width, height))
     line_mask = _build_line_mask(mask, circles, rectangles)
     if stages is not None:
@@ -1311,9 +1294,7 @@ def _detect_hybrid(
         stages["06_regularized_lines"] = _draw_stages_geometry(
             image, lines, [], []
         )
-    lines = _snap_line_vertices(
-        lines, max(12.0, 0.025 * min(width, height))
-    )
+    lines = _snap_line_vertices(lines, 15.0)
     drawing = TechnicalDrawing(
         image_width=width,
         image_height=height,

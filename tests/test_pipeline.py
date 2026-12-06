@@ -172,7 +172,7 @@ def test_hybrid_finds_large_circle_and_crossing_diameters(
     cv2.imwrite(str(source), image)
     output = np.zeros((1, 7, 8400), dtype=np.float32)
     output[0, :4, 0] = (320, 320, 460, 460)
-    output[0, 5, 0] = 0.9
+    output[0, 4, 0] = 0.9
 
     class FakeNet:
         def setInput(self, blob):
@@ -208,7 +208,7 @@ def test_open_half_circle_is_not_accepted_as_circle():
     assert not drawing.circles
 
 
-def test_model_circle_proposal_rejects_open_half_circle(
+def test_model_circle_box_outputs_one_measured_circle_for_open_arc(
     tmp_path, monkeypatch
 ):
     source = tmp_path / "open_arc.png"
@@ -231,7 +231,42 @@ def test_model_circle_proposal_rejects_open_half_circle(
     monkeypatch.setattr(cv2.dnn, "readNetFromONNX", lambda _: FakeNet())
     drawing = detect_file(source, model_path=model)
 
-    assert not drawing.circles
+    assert len(drawing.circles) == 1
+    assert drawing.circles[0].center.x == pytest.approx(450, abs=5)
+    assert drawing.circles[0].radius == pytest.approx(180, abs=8)
+
+
+def test_hybrid_does_not_add_circles_outside_yolo_boxes(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "model_count.png"
+    model = tmp_path / "best.onnx"
+    model.touch()
+    image = np.full((800, 1000, 3), 255, dtype=np.uint8)
+    cv2.circle(image, (250, 400), 90, (25, 25, 25), 5)
+    cv2.circle(image, (720, 400), 130, (25, 25, 25), 5)
+    cv2.imwrite(str(source), image)
+    output = np.zeros((1, 7, 8400), dtype=np.float32)
+    output[0, :4, 0] = (
+        250 * 640 / 1000,
+        400 * 640 / 800,
+        180 * 640 / 1000,
+        180 * 640 / 800,
+    )
+    output[0, 4, 0] = 0.95
+
+    class FakeNet:
+        def setInput(self, blob):
+            self.blob = blob
+
+        def forward(self):
+            return output
+
+    monkeypatch.setattr(cv2.dnn, "readNetFromONNX", lambda _: FakeNet())
+    drawing = detect_file(source, model_path=model)
+
+    assert len(drawing.circles) == 1
+    assert drawing.circles[0].center.x == pytest.approx(250, abs=5)
 
 
 def test_intersecting_circles_and_skew_quadrilateral(tmp_path, monkeypatch):
