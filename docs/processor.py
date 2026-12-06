@@ -1,12 +1,7 @@
-"""Computer-vision pipeline: sketch photo -> :class:`TechnicalDrawing`.
+"""Hybrid sketch geometry detection with an OpenCV-only fallback.
 
-Steps:
-    1. Preprocess (grayscale, blur, adaptive threshold, noise removal).
-    2. For each connected ink blob, classify the enclosed regions (holes) as
-       rectangles, circles or generic polygons. Using the hole avoids the
-       double inner/outer outline that a thick stroke produces.
-    3. Erase recognised shapes and detect straight strokes in what remains.
-    4. Regularise (snap near-horizontal / near-vertical geometry).
+The file pipeline uses YOLOv8 ONNX proposals refined against OpenCV contours.
+The array-based detector remains available and is used when the model is absent.
 """
 
 from __future__ import annotations
@@ -410,8 +405,271 @@ def detect(
     )
 
 
-def detect_file(
-    path: str | Path, config: DetectorConfig | None = None
+def _predict_boxes(
+    image: np.ndarray, net: cv2.dnn_Net
+) -> list[tuple[int, float, float, float, float]]:
+    """Return class-aware, non-overlapping model boxes."""
+    blob = cv2.dnn.blobFromImage(
+        image, 1 / 255.0, (640, 640), swapRB=True, crop=False
+    )
+    net.setInput(blob)
+    output = np.asarray(net.forward())
+    if output.shape != (1, 7, 8400):
+        raise ValueError(
+            f"Expected model output shape (1, 7, 8400), got {output.shape}."
+        )
+
+    predictions = output[0].T
+    boxes: list[tuple[int, float, float, float, float]] = []
+    for class_id in range(3):
+        class_boxes: list[list[int]] = []
+        confidences: list[float] = []
+        coordinates: list[tuple[float, float, float, float]] = []
+        for prediction in predictions:
+            scores = prediction[4:]
+            detected_class = int(np.argmax(scores))
+            confidence = float(scores[detected_class])
+            if detected_class != class_id or confidence < 0.45:
+                continue
+            center_x, center_y, width, height = prediction[:4]
+            x = float(center_x - width / 2)
+            y = float(center_y - height / 2)
+            box_width = float(width)
+            box_height = float(height)
+            class_boxes.append(
+                [
+                    int(round(x)),
+                    int(round(y)),
+                    int(round(box_width)),
+                    int(round(box_height)),
+                ]
+            )
+            confidences.append(confidence)
+            coordinates.append((x, y, box_width, box_height))
+
+        selected = cv2.dnn.NMSBoxes(
+            class_boxes, confidences, 0.45, 0.45
+        )
+        for index in np.asarray(selected).reshape(-1):
+            x, y, width, height = coordinates[int(index)]
+            boxes.append((class_id, x, y, width, height))
+    return boxes
+
+
+def _roi(
+    mask: np.ndarray, box: tuple[float, float, float, float]
+) -> tuple[np.ndarray, int, int] | None:
+    """Crop a detector box to the image bounds."""
+    x, y, width, height = box
+    left = max(0, int(math.floor(x)))
+    top = max(0, int(math.floor(y)))
+    right = min(mask.shape[1], int(math.ceil(x + width)))
+    bottom = min(mask.shape[0], int(math.ceil(y + height)))
+    if left >= right or top >= bottom:
+        return None
+    return mask[top:bottom, left:right], left, top
+
+
+def _refine_circle(
+    mask: np.ndarray, box: tuple[float, float, float, float]
+) -> Circle | None:
+    """Fit a circle to the largest contour inside a model box."""
+    cropped = _roi(mask, box)
+    if cropped is None:
+        return None
+    region, left, top = cropped
+    contours, _ = cv2.findContours(
+        region.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+    )
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    (center_x, center_y), radius = cv2.minEnclosingCircle(contour)
+    stroke = _stroke_width(region)
+    return Circle(
+        center=Point(x=left + float(center_x), y=top + float(center_y)),
+        radius=max(1.0, float(radius) - stroke / 2),
+    )
+
+
+def _refine_rectangle(
+    mask: np.ndarray,
+    box: tuple[float, float, float, float],
+    config: DetectorConfig,
+) -> Rectangle | None:
+    """Fit and square a rectangle contour inside a model box."""
+    cropped = _roi(mask, box)
+    if cropped is None:
+        return None
+    region, left, top = cropped
+    contours, _ = cv2.findContours(
+        region.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    (center_x, center_y), (width, height), angle = cv2.minAreaRect(contour)
+    stroke = _stroke_width(region)
+    width, height, angle = _snap_rect_angle(
+        width, height, angle, config.snap_angle_deg
+    )
+    width -= stroke
+    height -= stroke
+    if width <= 0 or height <= 0:
+        return None
+    return Rectangle(
+        center=Point(x=left + float(center_x), y=top + float(center_y)),
+        width=float(width),
+        height=float(height),
+        angle=float(angle),
+    )
+
+
+def _refine_line(
+    mask: np.ndarray, box: tuple[float, float, float, float]
+) -> LineSegment | None:
+    """Fit the dominant straight stroke inside a model box."""
+    cropped = _roi(mask, box)
+    if cropped is None:
+        return None
+    region, left, top = cropped
+    contours, _ = cv2.findContours(
+        region.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+    )
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    points = contour.reshape(-1, 2).astype(np.float32)
+    if len(points) < 2:
+        return None
+    vx, vy, x0, y0 = cv2.fitLine(
+        points, cv2.DIST_L2, 0, 0.01, 0.01
+    ).ravel()
+    axis = np.array([vx, vy])
+    origin = np.array([x0, y0])
+    projections = (points - origin) @ axis
+    start = origin + axis * projections.min()
+    end = origin + axis * projections.max()
+    return _segment(
+        start + np.array([left, top]), end + np.array([left, top])
+    )
+
+
+def _is_rectangle_edge(
+    line: LineSegment, rectangle: Rectangle, tolerance: float = 8.0
+) -> bool:
+    """Check whether a line overlaps one of a rectangle's edges."""
+    line_start = np.array([line.start.x, line.start.y])
+    line_end = np.array([line.end.x, line.end.y])
+    line_axis = line_end - line_start
+    line_length = np.linalg.norm(line_axis)
+    if line_length == 0:
+        return False
+    line_axis /= line_length
+    corners = rectangle.corners()
+    for start, end in zip(corners, corners[1:] + corners[:1]):
+        edge_start = np.array([start.x, start.y])
+        edge_end = np.array([end.x, end.y])
+        edge = edge_end - edge_start
+        edge_length = np.linalg.norm(edge)
+        if edge_length == 0:
+            continue
+        edge_axis = edge / edge_length
+        cross = line_axis[0] * edge_axis[1] - line_axis[1] * edge_axis[0]
+        if abs(cross) > math.sin(math.radians(10)):
+            continue
+        normal = np.array([-edge_axis[1], edge_axis[0]])
+        if max(
+            abs((line_start - edge_start) @ normal),
+            abs((line_end - edge_start) @ normal),
+        ) > tolerance:
+            continue
+        projections = sorted(
+            (
+                (line_start - edge_start) @ edge_axis,
+                (line_end - edge_start) @ edge_axis,
+            )
+        )
+        overlap = max(
+            0.0, min(projections[1], edge_length) - max(projections[0], 0.0)
+        )
+        if overlap >= 0.5 * min(line_length, edge_length):
+            return True
+    return False
+
+
+def _detect_hybrid(
+    image: np.ndarray, config: DetectorConfig, net: cv2.dnn_Net
 ) -> TechnicalDrawing:
-    """Load an image file and run :func:`detect` on it."""
-    return detect(load_image(path), config)
+    """Detect model-proposed shapes and refine them with OpenCV."""
+    if image is None or image.size == 0 or image.dtype != np.uint8:
+        raise ValueError("Expected a non-empty uint8 image.")
+
+    scale = config.max_side / max(image.shape[:2])
+    if scale < 1:
+        image = cv2.resize(
+            image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
+        )
+    height, width = image.shape[:2]
+    mask = preprocess(image, config)
+    scale_x = width / 640
+    scale_y = height / 640
+    rectangles: list[Rectangle] = []
+    circles: list[Circle] = []
+    lines: list[LineSegment] = []
+
+    for class_id, x, y, box_width, box_height in _predict_boxes(image, net):
+        box = (
+            x * scale_x,
+            y * scale_y,
+            box_width * scale_x,
+            box_height * scale_y,
+        )
+        if class_id == 0:
+            circle = _refine_circle(mask, box)
+            if circle is not None:
+                circles.append(circle)
+        elif class_id == 1:
+            rectangle = _refine_rectangle(mask, box, config)
+            if rectangle is not None:
+                rectangles.append(rectangle)
+        else:
+            line = _refine_line(mask, box)
+            if line is not None:
+                lines.append(line)
+
+    lines = [
+        line
+        for line in _merge_segments(lines, 6.0, 45.0)
+        if not any(_is_rectangle_edge(line, rectangle) for rectangle in rectangles)
+    ]
+    return TechnicalDrawing(
+        image_width=width,
+        image_height=height,
+        lines=tuple(snap_line(line, config.snap_angle_deg) for line in lines),
+        rectangles=tuple(rectangles),
+        circles=tuple(circles),
+    )
+
+
+def detect_file(
+    path: str | Path,
+    config: DetectorConfig | None = None,
+    model_path: str | Path | None = None,
+) -> TechnicalDrawing:
+    """Load an image and use the ONNX detector when its model is available."""
+    image = load_image(path)
+    module_dir = Path(__file__).resolve().parent
+    model_candidates = (
+        module_dir / "models" / "best.onnx",
+        module_dir.parent / "models" / "best.onnx",
+        module_dir.parent.parent / "models" / "best.onnx",
+    )
+    selected_model = Path(model_path) if model_path is not None else next(
+        (candidate for candidate in model_candidates if candidate.is_file()),
+        model_candidates[-1],
+    )
+    if not selected_model.is_file():
+        return detect(image, config)
+    net = cv2.dnn.readNetFromONNX(str(selected_model))
+    return _detect_hybrid(image, config or DetectorConfig(), net)

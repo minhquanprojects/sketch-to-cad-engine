@@ -10,7 +10,7 @@ import pytest
 
 from sketch2cad.main import main
 from sketch2cad.models import LineSegment, Point
-from sketch2cad.processor import detect, snap_line
+from sketch2cad.processor import detect, detect_file, snap_line
 from sketch2cad.renderer import render
 
 
@@ -65,6 +65,68 @@ def test_detects_and_regularises(sketch):
     line = drawing.lines[0]
     assert line.start.y == line.end.y
     assert line.length == pytest.approx(750, abs=20)
+
+
+def test_detect_file_uses_onnx_and_refines_detections(sketch, tmp_path, monkeypatch):
+    source = tmp_path / "sketch.png"
+    model = tmp_path / "best.onnx"
+    model.touch()
+    cv2.imwrite(str(source), sketch)
+
+    output = np.zeros((1, 7, 8400), dtype=np.float32)
+    detections = [
+        (0, (453, 199, 180, 220)),
+        (1, (160, 192, 220, 220)),
+        (2, (280, 477, 400, 35)),
+        (2, (160, 88, 220, 12)),
+    ]
+    for index, (class_id, box) in enumerate(detections):
+        output[0, :4, index] = box
+        output[0, 4 + class_id, index] = 0.9
+
+    class FakeNet:
+        def setInput(self, blob):
+            self.blob = blob
+
+        def forward(self):
+            return output
+
+    net = FakeNet()
+    loaded_models = []
+
+    def read_model(path):
+        loaded_models.append(path)
+        return net
+
+    monkeypatch.setattr(cv2.dnn, "readNetFromONNX", read_model)
+
+    drawing = detect_file(source, model_path=model)
+
+    assert loaded_models == [str(model)]
+    assert net.blob.shape == (1, 3, 640, 640)
+    assert len(drawing.rectangles) == 1
+    assert drawing.rectangles[0].width == pytest.approx(400, abs=15)
+    assert len(drawing.circles) == 1
+    assert drawing.circles[0].center.x == pytest.approx(850, abs=10)
+    assert len(drawing.lines) == 1
+    assert drawing.lines[0].length == pytest.approx(750, abs=20)
+
+
+def test_detect_file_falls_back_when_model_is_missing(
+    sketch, tmp_path, monkeypatch
+):
+    source = tmp_path / "sketch.png"
+    cv2.imwrite(str(source), sketch)
+
+    def fail_if_loaded(path):
+        raise AssertionError(f"Unexpected model load: {path}")
+
+    monkeypatch.setattr(cv2.dnn, "readNetFromONNX", fail_if_loaded)
+
+    actual = detect_file(source, model_path=tmp_path / "missing.onnx")
+    expected = detect(cv2.imread(str(source)))
+
+    assert actual == expected
 
 
 def test_joined_strokes_become_two_lines():

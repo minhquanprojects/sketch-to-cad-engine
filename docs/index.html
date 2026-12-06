@@ -83,18 +83,37 @@
             const files = ['__init__.py', 'models.py', 'processor.py', 'renderer.py', 'main.py'];
             for (const f of files) {
                 const resp = await fetch('./' + f);
+                if (!resp.ok) throw new Error('Unable to load ' + f);
                 const code = await resp.text();
                 pyodide.FS.writeFile('/sketch2cad/' + f, code);
             }
+
+            statusEl.textContent = 'Loading AI model...';
+            let modelStatus = 'AI model unavailable; OpenCV fallback is ready.';
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 30000);
+            try {
+                const response = await fetch('./models/best.onnx', { signal: controller.signal });
+                if (!response.ok) throw new Error('Model request failed');
+                const modelData = new Uint8Array(await response.arrayBuffer());
+                if (!pyodide.FS.analyzePath('/models').exists) pyodide.FS.mkdir('/models');
+                pyodide.FS.writeFile('/models/best.onnx', modelData);
+                modelStatus = 'AI model ready.';
+            } catch (err) {
+                modelStatus = 'AI model unavailable; OpenCV fallback is ready.';
+            } finally {
+                clearTimeout(timeout);
+            }
+
             await pyodide.runPythonAsync(`
                 import sys
                 sys.path.insert(0, '/')
                 import matplotlib
                 matplotlib.use('Agg')
-                from sketch2cad.processor import load_image, detect
-                import sketch2cad.main as _m
+                from sketch2cad.processor import detect_file
+                from sketch2cad.renderer import render
             `);
-            statusEl.textContent = "Engine Ready. Select a sketch image and click 'Convert to CAD'.";
+            statusEl.textContent = "Engine Ready. " + modelStatus + " Select a sketch image and click 'Convert to CAD'.";
             runBtn.textContent = "Convert to CAD";
             runBtn.disabled = false;
         } catch (err) {
@@ -124,9 +143,8 @@
             pyodide.globals.set("drawing_title", title);
 
             const summary = await pyodide.runPythonAsync(`
-                img = load_image('/input.png')
-                drawing = detect(img)
-                fn=getattr(_m,'convert',getattr(_m,'process_image',getattr(_m,'run',None))); fn('/input.png', '/output.png', '/output.pdf', title=drawing_title) if fn else _m.main(['-i','/input.png','-o','/','-t',drawing_title]); import glob, shutil; shutil.copy(glob.glob('/*.png')[0], '/output.png') if not __import__('os').path.exists('/output.png') else None; shutil.copy(glob.glob('/*.pdf')[0], '/output.pdf') if not __import__('os').path.exists('/output.pdf') else None
+                drawing = detect_file('/input.png')
+                render(drawing, '/', title=drawing_title, basename='output')
                 f"Detected {len(drawing.lines)} line(s), {len(drawing.rectangles)} rectangle(s), {len(drawing.circles)} circle(s)."
             `);
 

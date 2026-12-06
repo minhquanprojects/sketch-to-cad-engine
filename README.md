@@ -7,6 +7,7 @@ Chuyển ảnh chụp bản phác thảo kỹ thuật vẽ tay thành bản vẽ
 ## Tính năng
 
 - Nhận diện đoạn thẳng, hình chữ nhật, hình tròn
+- Phát hiện bằng YOLOv8 ONNX, tinh chỉnh contour/đo đạc bằng OpenCV
 - Chuẩn hóa hình học: nắn đường lệch dưới 10° về ngang/dọc, làm vuông góc hình chữ nhật
 - Đường kích thước tương đối, nét tâm cho đường tròn
 - Khung viền và khung tên kỹ thuật
@@ -47,6 +48,10 @@ drawing = detect_file("sketch.jpg")
 png, pdf = render(drawing, "out", title="Ban ve 01")
 ```
 
+Mặc định, `detect_file` dùng `models/best.onnx` nếu có; nếu không, lõi tự
+chuyển về bộ nhận diện OpenCV hiện tại. Có thể chỉ định model khác bằng
+`detect_file("sketch.jpg", model_path="path/to/model.onnx")`.
+
 | Tham số        | Ý nghĩa                          |
 |----------------|----------------------------------|
 | `--input`      | Đường dẫn ảnh phác thảo          |
@@ -59,7 +64,7 @@ png, pdf = render(drawing, "out", title="Ban ve 01")
  ảnh phác thảo
       │
       ▼
- processor.py  tiền xử lý → contour → phân loại → snapping
+ processor.py  YOLOv8 ONNX → ROI/contour OpenCV → tinh chỉnh → snapping
       │
       ▼
  models.py     TechnicalDrawing (Pydantic)
