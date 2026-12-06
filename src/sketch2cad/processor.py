@@ -15,6 +15,12 @@ import numpy as np
 
 from .models import Circle, LineSegment, Point, Rectangle, TechnicalDrawing
 
+_CONF_THRESHOLD = 0.25
+_NMS_THRESHOLD = 0.40
+_CIRCLE_DUPLICATE_DISTANCE_RATIO = 0.2
+_MAX_BACKGROUND_NOISE = 30.0
+_MIN_MARK_AREA = 4
+
 
 @dataclass(frozen=True)
 class DetectorConfig:
@@ -45,6 +51,43 @@ def load_image(path: str | Path) -> np.ndarray:
     if image is None:
         raise ValueError(f"Not a readable image: {path}")
     return image
+
+
+def _enhance_image(image: np.ndarray) -> np.ndarray:
+    """Normalize paper illumination and stretch pencil-mark contrast."""
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    background = cv2.GaussianBlur(gray, (51, 51), 0)
+    normalized = cv2.divide(gray, np.maximum(background, 1), scale=255)
+    darkness = np.maximum(255.0 - normalized.astype(np.float32), 0)
+    high_noise_floor = float(np.percentile(darkness, 99.5))
+    noise_floor = (
+        high_noise_floor
+        if high_noise_floor <= _MAX_BACKGROUND_NOISE
+        else float(np.percentile(darkness, 90))
+    )
+    dark_pixels = (darkness > noise_floor).astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(
+        dark_pixels, connectivity=8
+    )
+    retained_labels = (
+        stats[:, cv2.CC_STAT_AREA] >= _MIN_MARK_AREA
+    ).astype(np.uint8)
+    retained_labels[0] = 0
+    retained = retained_labels[labels]
+    signal = np.maximum(darkness - noise_floor, 0)
+    signal *= retained
+    active = signal[retained > 0]
+    if active.size == 0:
+        stretched = normalized
+    else:
+        high = float(np.percentile(active, 99))
+        if high <= 0:
+            stretched = normalized
+        else:
+            stretched = np.clip(
+                255.0 - signal * (255.0 / high), 0, 255
+            ).astype(np.uint8)
+    return cv2.cvtColor(stretched, cv2.COLOR_GRAY2BGR)
 
 
 def preprocess(image: np.ndarray, config: DetectorConfig) -> np.ndarray:
@@ -319,6 +362,7 @@ def detect(
         image = cv2.resize(
             image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
         )
+    image = _enhance_image(image)
     height, width = image.shape[:2]
     min_size = config.min_size_ratio * math.hypot(width, height)
     line_min_length = min_size * 1.1
@@ -406,7 +450,10 @@ def detect(
 
 
 def _predict_boxes(
-    image: np.ndarray, net: cv2.dnn_Net
+    image: np.ndarray,
+    net: cv2.dnn_Net,
+    conf_threshold: float = _CONF_THRESHOLD,
+    nms_threshold: float = _NMS_THRESHOLD,
 ) -> list[tuple[int, float, float, float, float]]:
     """Return class-aware, non-overlapping model boxes."""
     blob = cv2.dnn.blobFromImage(
@@ -429,7 +476,7 @@ def _predict_boxes(
             scores = prediction[4:]
             detected_class = int(np.argmax(scores))
             confidence = float(scores[detected_class])
-            if detected_class != class_id or confidence < 0.45:
+            if detected_class != class_id or confidence < conf_threshold:
                 continue
             center_x, center_y, width, height = prediction[:4]
             x = float(center_x - width / 2)
@@ -440,17 +487,55 @@ def _predict_boxes(
                 [
                     int(round(x)),
                     int(round(y)),
-                    int(round(box_width)),
-                    int(round(box_height)),
+                    max(1, int(round(box_width))),
+                    max(1, int(round(box_height))),
                 ]
             )
             confidences.append(confidence)
             coordinates.append((x, y, box_width, box_height))
 
+        if not class_boxes:
+            continue
         selected = cv2.dnn.NMSBoxes(
-            class_boxes, confidences, 0.45, 0.45
+            class_boxes, confidences, conf_threshold, nms_threshold
         )
-        for index in np.asarray(selected).reshape(-1):
+        selected_indices = (
+            {int(index) for index in np.asarray(selected).reshape(-1)}
+            if selected is not None
+            else set()
+        )
+        if class_id == 0:
+            ordered_indices = sorted(
+                range(len(class_boxes)),
+                key=lambda index: confidences[index],
+                reverse=True,
+            )
+            for index in ordered_indices:
+                if index in selected_indices:
+                    continue
+                center_x = coordinates[index][0] + coordinates[index][2] / 2
+                center_y = coordinates[index][1] + coordinates[index][3] / 2
+                min_dimension = min(coordinates[index][2:])
+                is_distinct = all(
+                    math.hypot(
+                        center_x
+                        - (coordinates[kept][0] + coordinates[kept][2] / 2),
+                        center_y
+                        - (coordinates[kept][1] + coordinates[kept][3] / 2),
+                    )
+                    >= _CIRCLE_DUPLICATE_DISTANCE_RATIO
+                    * min(
+                        min_dimension,
+                        coordinates[kept][2],
+                        coordinates[kept][3],
+                    )
+                    for kept in selected_indices
+                )
+                if is_distinct:
+                    selected_indices.add(index)
+        for index in sorted(
+            selected_indices, key=lambda item: confidences[item], reverse=True
+        ):
             x, y, width, height = coordinates[int(index)]
             boxes.append((class_id, x, y, width, height))
     return boxes
@@ -526,13 +611,23 @@ def _refine_rectangle(
 
 
 def _refine_line(
-    mask: np.ndarray, box: tuple[float, float, float, float]
+    mask: np.ndarray,
+    box: tuple[float, float, float, float],
+    circles: list[Circle],
+    min_length: float,
 ) -> LineSegment | None:
     """Fit the dominant straight stroke inside a model box."""
     cropped = _roi(mask, box)
     if cropped is None:
         return None
     region, left, top = cropped
+    region = region.copy()
+    for circle in circles:
+        center = (
+            int(round(circle.center.x - left)),
+            int(round(circle.center.y - top)),
+        )
+        cv2.circle(region, center, int(round(circle.radius)), 0, 5)
     contours, _ = cv2.findContours(
         region.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
     )
@@ -550,6 +645,8 @@ def _refine_line(
     projections = (points - origin) @ axis
     start = origin + axis * projections.min()
     end = origin + axis * projections.max()
+    if np.linalg.norm(end - start) < min_length:
+        return None
     return _segment(
         start + np.array([left, top]), end + np.array([left, top])
     )
@@ -598,6 +695,74 @@ def _is_rectangle_edge(
     return False
 
 
+def _snap_line_vertices(
+    lines: list[LineSegment], radius: float = 18.0
+) -> list[LineSegment]:
+    """Snap nearby segment endpoints to shared vertex coordinates."""
+    endpoints = [
+        np.array([point.x, point.y], dtype=float)
+        for line in lines
+        for point in (line.start, line.end)
+    ]
+    original_endpoints = [point.copy() for point in endpoints]
+    parents = list(range(len(endpoints)))
+
+    def find(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    for first in range(len(endpoints)):
+        for second in range(first + 1, len(endpoints)):
+            if first // 2 == second // 2:
+                continue
+            if np.linalg.norm(endpoints[first] - endpoints[second]) <= radius:
+                root_first = find(first)
+                root_second = find(second)
+                if root_first != root_second:
+                    parents[root_second] = root_first
+
+    clusters: dict[int, list[int]] = {}
+    for index in range(len(endpoints)):
+        clusters.setdefault(find(index), []).append(index)
+    for indices in clusters.values():
+        if len(indices) < 2:
+            continue
+        normals = []
+        offsets = []
+        for index in indices:
+            line_index = index // 2
+            start = original_endpoints[2 * line_index]
+            end = original_endpoints[2 * line_index + 1]
+            direction = end - start
+            length = np.linalg.norm(direction)
+            if length == 0:
+                continue
+            normal = np.array([-direction[1], direction[0]]) / length
+            normals.append(normal)
+            offsets.append(normal @ start)
+        vertex = np.mean(
+            [original_endpoints[index] for index in indices], axis=0
+        )
+        if len(normals) >= 2 and np.linalg.matrix_rank(normals) >= 2:
+            intersection = np.linalg.lstsq(
+                np.asarray(normals), np.asarray(offsets), rcond=None
+            )[0]
+            if max(
+                np.linalg.norm(intersection - original_endpoints[index])
+                for index in indices
+            ) <= radius:
+                vertex = intersection
+        for index in indices:
+            endpoints[index] = vertex
+
+    return [
+        _segment(endpoints[index], endpoints[index + 1])
+        for index in range(0, len(endpoints), 2)
+    ]
+
+
 def _detect_hybrid(
     image: np.ndarray, config: DetectorConfig, net: cv2.dnn_Net
 ) -> TechnicalDrawing:
@@ -610,6 +775,7 @@ def _detect_hybrid(
         image = cv2.resize(
             image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
         )
+    image = _enhance_image(image)
     height, width = image.shape[:2]
     mask = preprocess(image, config)
     scale_x = width / 640
@@ -634,7 +800,7 @@ def _detect_hybrid(
             if rectangle is not None:
                 rectangles.append(rectangle)
         else:
-            line = _refine_line(mask, box)
+            line = _refine_line(mask, box, circles, 0.05 * width)
             if line is not None:
                 lines.append(line)
 
@@ -643,10 +809,13 @@ def _detect_hybrid(
         for line in _merge_segments(lines, 6.0, 45.0)
         if not any(_is_rectangle_edge(line, rectangle) for rectangle in rectangles)
     ]
+    lines = _snap_line_vertices(
+        [snap_line(line, config.snap_angle_deg) for line in lines]
+    )
     return TechnicalDrawing(
         image_width=width,
         image_height=height,
-        lines=tuple(snap_line(line, config.snap_angle_deg) for line in lines),
+        lines=tuple(lines),
         rectangles=tuple(rectangles),
         circles=tuple(circles),
     )

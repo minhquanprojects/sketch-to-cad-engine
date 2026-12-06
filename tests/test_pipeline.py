@@ -9,8 +9,15 @@ import numpy as np
 import pytest
 
 from sketch2cad.main import main
-from sketch2cad.models import LineSegment, Point
-from sketch2cad.processor import detect, detect_file, snap_line
+from sketch2cad.models import Circle, LineSegment, Point
+from sketch2cad.processor import (
+    _predict_boxes,
+    _refine_line,
+    _snap_line_vertices,
+    detect,
+    detect_file,
+    snap_line,
+)
 from sketch2cad.renderer import render
 
 
@@ -65,6 +72,90 @@ def test_detects_and_regularises(sketch):
     line = drawing.lines[0]
     assert line.start.y == line.end.y
     assert line.length == pytest.approx(750, abs=20)
+
+
+def test_detects_faint_pencil_rectangle():
+    height, width = 900, 1200
+    y, x = np.indices((height, width))
+    image = np.clip(
+        225 + 20 * x / width + 8 * y / height, 0, 255
+    ).astype(np.uint8)
+    cv2.rectangle(image, (100, 120), (500, 420), 210, 2, cv2.LINE_AA)
+
+    drawing = detect(cv2.cvtColor(image, cv2.COLOR_GRAY2BGR))
+
+    assert len(drawing.rectangles) == 1
+    assert drawing.rectangles[0].width == pytest.approx(400, abs=20)
+    assert drawing.rectangles[0].height == pytest.approx(300, abs=20)
+
+
+def test_overlapping_circle_boxes_survive_nms(monkeypatch):
+    output = np.zeros((1, 7, 8400), dtype=np.float32)
+    detections = [
+        ((250, 300, 120, 120), 0.95),
+        ((300, 300, 120, 120), 0.85),
+        ((252, 300, 120, 120), 0.80),
+    ]
+    for index, (box, confidence) in enumerate(detections):
+        output[0, :4, index] = box
+        output[0, 4, index] = confidence
+
+    class FakeNet:
+        def setInput(self, blob):
+            self.blob = blob
+
+        def forward(self):
+            return output
+
+    thresholds = []
+    nms_boxes = cv2.dnn.NMSBoxes
+
+    def record_thresholds(boxes, confidences, conf_threshold, nms_threshold):
+        thresholds.append((conf_threshold, nms_threshold))
+        return nms_boxes(boxes, confidences, conf_threshold, nms_threshold)
+
+    monkeypatch.setattr(cv2.dnn, "NMSBoxes", record_thresholds)
+
+    boxes = _predict_boxes(
+        np.full((640, 640, 3), 255, dtype=np.uint8), FakeNet()
+    )
+
+    assert len(boxes) == 2
+    assert thresholds == [(0.25, 0.40)]
+
+
+def test_refine_line_masks_circle_outline():
+    mask = np.zeros((300, 300), dtype=np.uint8)
+    cv2.circle(mask, (150, 150), 70, 255, 5)
+    circle = Circle(center=Point(x=150, y=150), radius=70)
+
+    line = _refine_line(mask, (80, 80, 140, 140), [circle], 15)
+
+    assert line is None
+
+
+def test_narrow_line_roi_and_vertex_snapping():
+    mask = np.zeros((200, 240), dtype=np.uint8)
+    cv2.line(mask, (20, 100), (210, 100), 255, 3)
+
+    line = _refine_line(mask, (18, 96, 194, 8), [], 10)
+    assert line is not None
+    assert line.length == pytest.approx(190, abs=5)
+
+    segments = _snap_line_vertices(
+        [
+            LineSegment(
+                start=Point(x=10, y=10), end=Point(x=100, y=10)
+            ),
+            LineSegment(
+                start=Point(x=115, y=15), end=Point(x=115, y=100)
+            ),
+        ]
+    )
+
+    assert segments[0].end == segments[1].start
+    assert segments[0].end.x == pytest.approx(115)
+    assert segments[0].end.y == pytest.approx(10)
 
 
 def test_detect_file_uses_onnx_and_refines_detections(sketch, tmp_path, monkeypatch):

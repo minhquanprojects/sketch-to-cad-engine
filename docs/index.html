@@ -91,16 +91,31 @@
             statusEl.textContent = 'Loading AI model...';
             let modelStatus = 'AI model unavailable; OpenCV fallback is ready.';
             const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 30000);
+            const timeout = setTimeout(() => controller.abort(), 60000);
             try {
-                const response = await fetch('./models/best.onnx', { signal: controller.signal });
-                if (!response.ok) throw new Error('Model request failed');
+                const modelUrl = new URL(
+                    'models/best.onnx',
+                    window.location.href.endsWith('/')
+                        ? window.location.href
+                        : window.location.href + '/'
+                ).href;
+                const response = await fetch(modelUrl, {
+                    signal: controller.signal,
+                });
+                if (!response.ok) {
+                    throw new Error('HTTP ' + response.status);
+                }
                 const modelData = new Uint8Array(await response.arrayBuffer());
                 if (!pyodide.FS.analyzePath('/models').exists) pyodide.FS.mkdir('/models');
                 pyodide.FS.writeFile('/models/best.onnx', modelData);
-                modelStatus = 'AI model ready.';
+                modelStatus = 'Engine & AI Model Ready.';
             } catch (err) {
-                modelStatus = 'AI model unavailable; OpenCV fallback is ready.';
+                const detail = err && err.name === 'AbortError'
+                    ? 'request timed out'
+                    : err && typeof err.message === 'string'
+                        ? err.message.slice(0, 120)
+                        : 'request failed';
+                modelStatus = 'Engine Ready. AI model unavailable (' + detail + '); OpenCV fallback is ready.';
             } finally {
                 clearTimeout(timeout);
             }
@@ -113,7 +128,7 @@
                 from sketch2cad.processor import detect_file
                 from sketch2cad.renderer import render
             `);
-            statusEl.textContent = "Engine Ready. " + modelStatus + " Select a sketch image and click 'Convert to CAD'.";
+            statusEl.textContent = modelStatus + " Select a sketch image and click 'Convert to CAD'.";
             runBtn.textContent = "Convert to CAD";
             runBtn.disabled = false;
         } catch (err) {
