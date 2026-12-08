@@ -1,10 +1,13 @@
 """Resolve raw sketch geometry into a validated intermediate representation."""
 
 import math
+from dataclasses import dataclass
+from itertools import combinations
 
 import numpy as np
 
 from .contracts import Centerline, Hole, PlateOutline, SketchIR
+from .detector import RawGeometry
 
 
 def _point(value: object) -> np.ndarray:
@@ -51,7 +54,7 @@ def _snap_polygon(
     if len(vertices) < 3:
         raise ValueError("A polygon outline requires at least three vertices")
 
-    merge_distance = max(12.0, 3.0 * stroke_width)
+    merge_distance = max(14.0, 3.0 * stroke_width)
     merged = True
     while merged and len(vertices) > 3:
         merged = False
@@ -125,20 +128,6 @@ def _snap_polygon(
     return [(float(vertex[0]), float(vertex[1])) for vertex in deduplicated]
 
 
-def _project_point(
-    point: np.ndarray, start: np.ndarray, end: np.ndarray
-) -> tuple[np.ndarray, float]:
-    direction = end - start
-    length_squared = float(direction @ direction)
-    if length_squared == 0:
-        return start.copy(), float(np.linalg.norm(point - start))
-    parameter = float(
-        np.clip((point - start) @ direction / length_squared, 0, 1)
-    )
-    projection = start + parameter * direction
-    return projection, float(np.linalg.norm(point - projection))
-
-
 def _line_bounds(outline: PlateOutline) -> float:
     if outline.vertices:
         points = [_point(vertex) for vertex in outline.vertices]
@@ -196,8 +185,71 @@ def _outline_intersections(
     return intersections
 
 
-def solve_sketch_ir(raw_data: dict, stroke_width: float) -> SketchIR:
-    """Snap detected geometry and return a validated SketchIR."""
+def _snap_centerline(
+    start: np.ndarray,
+    end: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    direction = end - start
+    length = float(np.linalg.norm(direction))
+    angle = math.degrees(math.atan2(direction[1], direction[0])) % 180
+    midpoint = (start + end) / 2
+    if min(angle, 180 - angle) < 6:
+        snapped_direction = np.array(
+            [math.copysign(length, direction[0]), 0.0]
+        )
+        return (
+            midpoint - snapped_direction / 2,
+            midpoint + snapped_direction / 2,
+        )
+    if abs(angle - 90) < 6:
+        snapped_direction = np.array(
+            [0.0, math.copysign(length, direction[1])]
+        )
+        return (
+            midpoint - snapped_direction / 2,
+            midpoint + snapped_direction / 2,
+        )
+    return start, end
+
+
+def _line_projection(
+    point: np.ndarray,
+    start: np.ndarray,
+    end: np.ndarray,
+) -> tuple[np.ndarray, float, float]:
+    direction = end - start
+    length_squared = float(direction @ direction)
+    if length_squared == 0:
+        return start.copy(), float(np.linalg.norm(point - start)), 0.0
+    parameter = float((point - start) @ direction / length_squared)
+    projection = start + parameter * direction
+    return projection, float(np.linalg.norm(point - projection)), parameter
+
+
+def _angle_between(
+    first_start: np.ndarray,
+    first_end: np.ndarray,
+    second_start: np.ndarray,
+    second_end: np.ndarray,
+) -> float:
+    first = first_end - first_start
+    second = second_end - second_start
+    first_length = float(np.linalg.norm(first))
+    second_length = float(np.linalg.norm(second))
+    cosine = abs(float(first @ second) / (first_length * second_length))
+    return math.degrees(math.acos(float(np.clip(cosine, -1.0, 1.0))))
+
+
+@dataclass
+class _LineCandidate:
+    start: np.ndarray
+    end: np.ndarray
+    length: float
+    features: set[str]
+
+
+def solve_sketch_ir(raw_data: RawGeometry, stroke_width: float) -> SketchIR:
+    """Validate candidate centerlines and assemble the solved representation."""
     outline_circle = raw_data.get("outline_circle")
     raw_vertices = raw_data.get("outline_vertices")
     if outline_circle is not None:
@@ -207,8 +259,9 @@ def solve_sketch_ir(raw_data: dict, stroke_width: float) -> SketchIR:
             radius=float(outline_circle["radius"]),
         )
     elif raw_vertices:
-        vertices = _snap_polygon(raw_vertices, stroke_width)
-        outline = PlateOutline(vertices=vertices)
+        outline = PlateOutline(
+            vertices=_snap_polygon(raw_vertices, stroke_width)
+        )
     else:
         raise ValueError("Raw geometry must contain an outline")
 
@@ -220,37 +273,120 @@ def solve_sketch_ir(raw_data: dict, stroke_width: float) -> SketchIR:
         )
         for item in raw_data.get("holes", [])
     ]
-    raw_lines = raw_data.get("centerlines", [])
-    association_tolerance = max(10.0, 2.5 * stroke_width)
-    line_arrays: list[tuple[np.ndarray, np.ndarray]] = []
-    for item in raw_lines:
-        start = _point(item["start"])
-        end = _point(item["end"])
-        if np.linalg.norm(end - start) > 0:
-            line_arrays.append((start, end))
+    features: list[tuple[str, np.ndarray, float]] = [
+        (hole.id, _point(hole.center), hole.radius * 2) for hole in holes
+    ]
+    if outline.center is not None and outline.radius is not None:
+        features.append(
+            (
+                "outline_circle",
+                _point(outline.center),
+                outline.radius * 2,
+            )
+        )
 
-    feature_centers = [(hole.id, _point(hole.center)) for hole in holes]
-    if outline.center is not None:
-        feature_centers.append(("outline_circle", _point(outline.center)))
-
-    associated_ids: list[list[str]] = [[] for _ in line_arrays]
-    line_anchors: list[list[np.ndarray]] = [[] for _ in line_arrays]
-    projected_centers: dict[str, tuple[np.ndarray, float]] = {}
-    for feature_id, center in feature_centers:
-        nearby: list[tuple[float, int, np.ndarray]] = []
-        for line_index, (start, end) in enumerate(line_arrays):
-            projection, distance = _project_point(center, start, end)
-            if distance < association_tolerance:
-                nearby.append((distance, line_index, projection))
-        if not nearby:
+    tolerance = max(12.0, 3.0 * stroke_width)
+    candidates: list[_LineCandidate] = []
+    for item in raw_data.get("centerlines", []):
+        start, end = _snap_centerline(
+            _point(item["start"]),
+            _point(item["end"]),
+        )
+        length = float(np.linalg.norm(end - start))
+        if length == 0:
             continue
-        nearest = min(nearby, key=lambda item: item[0])
-        projected_centers[feature_id] = (nearest[2], nearest[0])
-        for _, line_index, _ in nearby:
-            if feature_id != "outline_circle":
-                associated_ids[line_index].append(feature_id)
-            else:
-                line_anchors[line_index].append(center)
+        associated: set[str] = set()
+        for feature_id, center, diameter in features:
+            _, distance, parameter = _line_projection(
+                center, start, end
+            )
+            if (
+                distance <= tolerance
+                and 0 <= parameter <= 1
+                and length >= 0.45 * diameter
+            ):
+                associated.add(feature_id)
+        if associated:
+            candidates.append(
+                _LineCandidate(start, end, length, associated)
+            )
+
+    feature_centers = {
+        feature_id: center for feature_id, center, _ in features
+    }
+    feature_counts = {feature_id: 0 for feature_id, _, _ in features}
+    selected: set[int] = set()
+    for feature_id, _, _ in features:
+        slots = 2 - feature_counts[feature_id]
+        if slots <= 0:
+            continue
+        available = [
+            index
+            for index, candidate in enumerate(candidates)
+            if feature_id in candidate.features
+            and index not in selected
+            and all(
+                feature_counts[associated_id] < 2
+                for associated_id in candidate.features
+            )
+        ]
+        if len(available) <= slots:
+            chosen = available
+        elif slots == 1:
+            chosen = [
+                max(available, key=lambda index: candidates[index].length)
+            ]
+        else:
+            chosen_pair = min(
+                combinations(available, 2),
+                key=lambda pair: (
+                    abs(
+                        90
+                        - _angle_between(
+                            candidates[pair[0]].start,
+                            candidates[pair[0]].end,
+                            candidates[pair[1]].start,
+                            candidates[pair[1]].end,
+                        )
+                    ),
+                    -sum(candidates[index].length for index in pair),
+                ),
+            )
+            chosen = list(chosen_pair)
+        for index in chosen:
+            selected.add(index)
+            for associated_id in candidates[index].features:
+                feature_counts[associated_id] += 1
+
+    projected_centers: dict[str, np.ndarray] = {}
+    for feature_id, center, _ in features:
+        indexes = [
+            index
+            for index in selected
+            if feature_id in candidates[index].features
+        ]
+        if not indexes:
+            continue
+        if len(indexes) == 2:
+            intersection = _line_intersection(
+                candidates[indexes[0]].start,
+                candidates[indexes[0]].end,
+                candidates[indexes[1]].start,
+                candidates[indexes[1]].end,
+            )
+            if (
+                intersection is not None
+                and np.linalg.norm(intersection - center) <= 2 * tolerance
+            ):
+                projected_centers[feature_id] = intersection
+                continue
+        longest = max(indexes, key=lambda index: candidates[index].length)
+        projection, _, _ = _line_projection(
+            center,
+            candidates[longest].start,
+            candidates[longest].end,
+        )
+        projected_centers[feature_id] = projection
 
     adjusted_holes = [
         hole.model_copy(
@@ -258,39 +394,39 @@ def solve_sketch_ir(raw_data: dict, stroke_width: float) -> SketchIR:
                 "center": tuple(
                     map(
                         float,
-                        projected_centers.get(
-                            hole.id, (_point(hole.center), 0)
-                        )[0],
+                        projected_centers.get(hole.id, _point(hole.center)),
                     )
                 )
             }
         )
         for hole in holes
     ]
+    adjusted_centers = {
+        hole.id: _point(hole.center) for hole in adjusted_holes
+    }
     hole_ids = {hole.id for hole in adjusted_holes}
-    bounding_size = _line_bounds(outline)
-    extension = max(10.0, 0.04 * bounding_size)
+    extension = max(12.0, 0.04 * _line_bounds(outline))
     centerlines: list[Centerline] = []
-    for line_index, (start, end) in enumerate(line_arrays):
-        if line_anchors[line_index]:
-            anchor_projection, _ = _project_point(
-                line_anchors[line_index][0], start, end
-            )
-            shift = line_anchors[line_index][0] - anchor_projection
-            start = start + shift
-            end = end + shift
-        direction = end - start
-        length = float(np.linalg.norm(direction))
-        angle = math.degrees(math.atan2(direction[1], direction[0])) % 180
-        midpoint = (start + end) / 2
-        if min(angle, 180 - angle) < 6:
-            direction = np.array([math.copysign(length, direction[0]), 0.0])
-            start = midpoint - direction / 2
-            end = midpoint + direction / 2
-        elif abs(angle - 90) < 6:
-            direction = np.array([0.0, math.copysign(length, direction[1])])
-            start = midpoint - direction / 2
-            end = midpoint + direction / 2
+    for index in sorted(
+        selected,
+        key=lambda item: candidates[item].length,
+        reverse=True,
+    ):
+        candidate = candidates[index]
+        start = candidate.start.copy()
+        end = candidate.end.copy()
+        anchors = [
+            adjusted_centers.get(feature_id, feature_centers[feature_id])
+            for feature_id in candidate.features
+            if feature_id in hole_ids
+        ]
+        if "outline_circle" in candidate.features:
+            anchors.append(feature_centers["outline_circle"])
+        if anchors:
+            anchor = np.mean(anchors, axis=0)
+            projection, _, _ = _line_projection(anchor, start, end)
+            start += anchor - projection
+            end += anchor - projection
         direction = end - start
         length = float(np.linalg.norm(direction))
         unit = direction / length
@@ -301,9 +437,7 @@ def solve_sketch_ir(raw_data: dict, stroke_width: float) -> SketchIR:
         )
         extended_start = start + unit * (min(projections) - extension)
         extended_end = start + unit * (max(projections) + extension)
-        through_hole_ids = sorted(
-            set(associated_ids[line_index]).intersection(hole_ids)
-        )
+        through_hole_ids = sorted(set(candidate.features).intersection(hole_ids))
         centerlines.append(
             Centerline(
                 start=tuple(map(float, extended_start)),

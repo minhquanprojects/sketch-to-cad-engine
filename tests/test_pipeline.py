@@ -486,3 +486,50 @@ def test_run_sketch_pipeline_reports_input_validation_errors():
 
     with pytest.raises(ValueError, match="Ảnh đầu vào không hợp lệ"):
         run_sketch_pipeline(image)
+
+
+def test_pipeline_keeps_near_edge_circle_and_two_diameters(tmp_path: Path):
+    image = np.full((640, 640, 3), 255, dtype=np.uint8)
+    cv2.circle(image, (320, 320), 300, (20, 20, 20), 4, cv2.LINE_AA)
+    cv2.line(image, (20, 320), (620, 320), (20, 20, 20), 4, cv2.LINE_AA)
+    cv2.line(image, (320, 20), (320, 620), (20, 20, 20), 4, cv2.LINE_AA)
+
+    sketch_ir, _ = run_sketch_pipeline(image, tmp_path / "missing.onnx")
+
+    assert sketch_ir.outline.center is not None
+    assert sketch_ir.outline.radius == pytest.approx(300, abs=5)
+    assert len(sketch_ir.centerlines) == 2
+    directions = [
+        np.asarray(line.end) - np.asarray(line.start)
+        for line in sketch_ir.centerlines
+    ]
+    assert abs(float(directions[0] @ directions[1])) < 1e-6
+
+
+def test_pipeline_finds_two_intersecting_holes_in_skew_quad(tmp_path: Path):
+    image = np.full((650, 750, 3), 255, dtype=np.uint8)
+    vertices = np.asarray(
+        [(90, 100), (650, 180), (570, 540), (140, 470)],
+        dtype=np.int32,
+    )
+    cv2.polylines(image, [vertices], True, (20, 20, 20), 5, cv2.LINE_AA)
+    cv2.circle(image, (320, 290), 55, (20, 20, 20), 4, cv2.LINE_AA)
+    cv2.circle(image, (395, 315), 55, (20, 20, 20), 4, cv2.LINE_AA)
+
+    sketch_ir, _ = run_sketch_pipeline(image, tmp_path / "missing.onnx")
+
+    assert sketch_ir.outline.vertices is not None
+    solved_vertices = np.asarray(sketch_ir.outline.vertices)
+    assert len(solved_vertices) == 4
+    for vertex in vertices:
+        distances = np.linalg.norm(solved_vertices - vertex, axis=1)
+        assert float(np.min(distances)) < 15
+    assert len(sketch_ir.holes) == 2
+    assert all(
+        hole.radius == pytest.approx(55, abs=8) for hole in sketch_ir.holes
+    )
+    expected_centers = np.asarray([(320, 290), (395, 315)])
+    actual_centers = np.asarray([hole.center for hole in sketch_ir.holes])
+    for center in expected_centers:
+        distances = np.linalg.norm(actual_centers - center, axis=1)
+        assert float(np.min(distances)) < 10

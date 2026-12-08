@@ -1,10 +1,36 @@
 """Extract raw mechanical plate geometry from a sketch image."""
 
 import math
+from collections import Counter
 from pathlib import Path
+from typing import TypedDict
 
 import cv2
 import numpy as np
+
+
+class CircleData(TypedDict):
+    center: tuple[float, float]
+    radius: float
+
+
+class HoleData(TypedDict):
+    id: str
+    center: tuple[float, float]
+    radius: float
+
+
+class RawLineData(TypedDict):
+    start: tuple[float, float]
+    end: tuple[float, float]
+
+
+class RawGeometry(TypedDict):
+    outline_circle: CircleData | None
+    outline_vertices: list[tuple[float, float]] | None
+    holes: list[HoleData]
+    centerlines: list[RawLineData]
+    residual_mask: np.ndarray
 
 
 def _default_model_path() -> Path:
@@ -182,48 +208,36 @@ def _hough_circles(
     return accepted
 
 
-def _find_outline_polygon(
-    mask: np.ndarray,
-) -> tuple[list[tuple[float, float]] | None, np.ndarray | None]:
-    contours, _ = cv2.findContours(
-        mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
-    )
-    minimum_area = mask.shape[0] * mask.shape[1] * 0.01
-    candidates = [
-        contour
-        for contour in contours
-        if cv2.contourArea(contour) >= minimum_area
-    ]
-    if not candidates:
-        return None, None
-    contour = max(candidates, key=cv2.contourArea)
+def _approximate_polygon(
+    contour: np.ndarray,
+) -> tuple[list[tuple[float, float]] | None, int | None]:
     perimeter = cv2.arcLength(contour, True)
     if perimeter <= 0:
         return None, None
 
-    approximations: list[np.ndarray] = []
-    for factor in np.linspace(0.005, 0.03, 11):
-        approximation = cv2.approxPolyDP(
-            contour, float(factor * perimeter), True
-        )
-        approximations.append(approximation)
+    epsilons = np.arange(0.01, 0.0401, 0.005) * perimeter
+    approximations = [
+        cv2.approxPolyDP(contour, float(epsilon), True)
+        for epsilon in epsilons
+    ]
     counts = [len(approximation) for approximation in approximations]
-    stable_count = max(
-        set(counts), key=lambda count: (counts.count(count), count)
-    )
-    stable = [
+    valid_counts = [count for count in counts if 3 <= count <= 8]
+    if not valid_counts:
+        return None, None
+    stable_count, frequency = Counter(valid_counts).most_common(1)[0]
+    if frequency < 3:
+        return None, None
+    candidates = [
         approximation
         for approximation in approximations
         if len(approximation) == stable_count
     ]
-    approximation = stable[-1]
-    if stable_count < 3 or stable_count > 12:
-        return None, None
+    approximation = candidates[len(candidates) // 2]
     vertices = [
         (float(point[0]), float(point[1]))
         for point in approximation.reshape(-1, 2)
     ]
-    return vertices, contour
+    return vertices, stable_count
 
 
 def _is_inside_polygon(
@@ -235,6 +249,89 @@ def _is_inside_polygon(
         contour, (float(circle[0]), float(circle[1])), True
     )
     return distance > circle[2]
+
+
+def _fit_circle(contour: np.ndarray) -> tuple[float, float, float]:
+    moments = cv2.moments(contour)
+    if moments["m00"] == 0:
+        center_x, center_y = cv2.minEnclosingCircle(contour)[0]
+    else:
+        center_x = moments["m10"] / moments["m00"]
+        center_y = moments["m01"] / moments["m00"]
+    points = contour.reshape(-1, 2).astype(float)
+    distances = np.hypot(points[:, 0] - center_x, points[:, 1] - center_y)
+    return float(center_x), float(center_y), float(np.mean(distances))
+
+
+def _inside_outline(
+    circle: tuple[float, float, float],
+    outline_circle: CircleData | None,
+    outline_contour: np.ndarray | None,
+) -> bool:
+    center_x, center_y, radius = circle
+    if outline_circle is not None:
+        outline_center = outline_circle["center"]
+        outline_radius = float(outline_circle["radius"])
+        return (
+            math.hypot(
+                center_x - float(outline_center[0]),
+                center_y - float(outline_center[1]),
+            )
+            + radius
+            < outline_radius
+        )
+    return _is_inside_polygon(circle, outline_contour)
+
+
+def _deduplicate_circles(
+    circles: list[tuple[float, float, float]],
+) -> list[tuple[float, float, float]]:
+    unique: list[tuple[float, float, float]] = []
+    for circle in sorted(circles, key=lambda item: item[2], reverse=True):
+        duplicate = any(
+            math.hypot(circle[0] - known[0], circle[1] - known[1])
+            < max(8.0, min(circle[2], known[2]) * 0.2)
+            and abs(circle[2] - known[2]) < max(8.0, known[2] * 0.15)
+            for known in unique
+        )
+        if not duplicate:
+            unique.append(circle)
+    return unique
+
+
+def _contour_circle_candidates(
+    mask: np.ndarray,
+    minimum_area: float,
+) -> list[tuple[float, float, float]]:
+    contours, _ = cv2.findContours(
+        mask.copy(), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE
+    )
+    candidates: list[tuple[float, float, float]] = []
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        perimeter = cv2.arcLength(contour, True)
+        if area < minimum_area or perimeter <= 0:
+            continue
+        circularity = 4 * math.pi * area / (perimeter * perimeter)
+        if circularity < 0.75:
+            continue
+        candidates.append(_fit_circle(contour))
+    return candidates
+
+
+def _erase_circle_band(
+    mask: np.ndarray,
+    circle: tuple[float, float, float],
+    band: int,
+) -> None:
+    center_x, center_y, radius = circle
+    cv2.circle(
+        mask,
+        (int(round(center_x)), int(round(center_y))),
+        int(round(radius)),
+        0,
+        max(1, 2 * band),
+    )
 
 
 def _merge_segments(
@@ -271,8 +368,8 @@ def _merge_segments(
                 if abs(float(cross_product)) >= math.sin(math.radians(5)):
                     continue
                 if float(np.dot(first_axis, second_axis)) < 0:
-                    second_axis = -second_axis
                     second = second[::-1]
+                    second_axis = -second_axis
                 axis = first_axis + second_axis
                 axis_length = float(np.linalg.norm(axis))
                 if axis_length == 0:
@@ -284,7 +381,7 @@ def _merge_segments(
                 perpendicular_distance = abs(
                     float((second_midpoint - first_midpoint) @ normal)
                 )
-                if perpendicular_distance >= 8:
+                if perpendicular_distance >= 10:
                     continue
                 first_interval = sorted(
                     float(point @ axis) for point in first
@@ -297,7 +394,7 @@ def _merge_segments(
                     max(first_interval[0], second_interval[0])
                     - min(first_interval[1], second_interval[1]),
                 )
-                if gap >= 25:
+                if gap >= 35:
                     continue
                 first_weight = first_length
                 second_weight = second_length
@@ -321,14 +418,15 @@ def _merge_segments(
 
 
 def _extract_centerlines(
-    mask: np.ndarray, stroke_width: float
+    mask: np.ndarray,
 ) -> list[dict[str, tuple[float, float]]]:
-    minimum_length = max(20, int(round(min(mask.shape) * 0.12)))
+    height, width = mask.shape
+    minimum_length = max(25, int(0.08 * min(height, width)))
     lines = cv2.HoughLinesP(
         mask,
         1,
-        np.pi / 360,
-        threshold=max(12, int(round(minimum_length * 0.4))),
+        np.pi / 180,
+        threshold=30,
         minLineLength=minimum_length,
         maxLineGap=25,
     )
@@ -349,7 +447,7 @@ def detect_raw_geometry(
     binary_mask: np.ndarray,
     stroke_width: float,
     model_path: str | Path | None = None,
-) -> dict:
+) -> RawGeometry:
     """Detect circles, a plate outline, and candidate centerlines."""
     if image.size == 0 or binary_mask.size == 0:
         raise ValueError("Image and binary mask must be non-empty")
@@ -358,93 +456,132 @@ def detect_raw_geometry(
     if binary_mask.ndim != 2:
         raise ValueError("Binary mask must be a single-channel image")
 
+    kernel_size = max(5, int(round(stroke_width * 2.5)) | 1)
+    kernel = np.ones((kernel_size, kernel_size), dtype=np.uint8)
+    closed_mask = cv2.morphologyEx(
+        binary_mask, cv2.MORPH_CLOSE, kernel
+    )
+    outer_contours, _ = cv2.findContours(
+        closed_mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if not outer_contours:
+        return {
+            "outline_circle": None,
+            "outline_vertices": None,
+            "holes": [],
+            "centerlines": [],
+            "residual_mask": closed_mask.copy(),
+        }
+
+    outer_contour = max(outer_contours, key=cv2.contourArea)
+    outline_area = float(cv2.contourArea(outer_contour))
+    outline_perimeter = float(cv2.arcLength(outer_contour, True))
+    if outline_area <= 0 or outline_perimeter <= 0:
+        raise ValueError("The outer contour has no measurable area")
+    circularity = (
+        4 * math.pi * outline_area / (outline_perimeter * outline_perimeter)
+    )
+    outline_vertices, stable_vertex_count = _approximate_polygon(outer_contour)
+    is_polygon = stable_vertex_count == 4 and circularity >= 0.78
+    is_circle = circularity >= 0.78 and not is_polygon
+
+    outline_circle: CircleData | None = None
+    if is_circle:
+        center_x, center_y, radius = _fit_circle(outer_contour)
+        outline_circle = {
+            "center": (center_x, center_y),
+            "radius": radius,
+        }
+        outline_vertices = None
+    elif outline_vertices is None:
+        raise ValueError("The outer polygon could not be approximated")
+
     selected_path = (
         Path(model_path) if model_path is not None else _default_model_path()
     )
-    if selected_path.is_file():
-        proposals = _circle_boxes(image, selected_path)
-        circles = [
-            refined
+    model_available = selected_path.is_file()
+    proposals = _circle_boxes(image, selected_path) if model_available else []
+    if outline_circle is not None:
+        if model_available:
+            outline_radius = float(outline_circle["radius"])
+            hole_candidates = [
+                proposal
+                for proposal in proposals
+                if proposal[2] < 0.45 * outline_radius
+                and _inside_outline(proposal, outline_circle, None)
+            ]
+        else:
+            hole_candidates = []
+    elif model_available:
+        hole_candidates = [
+            proposal
             for proposal in proposals
-            if (
-                refined := _refine_circle(
-                    binary_mask,
-                    (proposal[0], proposal[1]),
-                    proposal[2],
-                    stroke_width,
-                )
-            )
-            is not None
+            if _inside_outline(proposal, None, outer_contour)
         ]
     else:
-        circles = _hough_circles(binary_mask, stroke_width)
-
-    residual_mask = binary_mask.copy()
-    for center_x, center_y, radius in circles:
-        erase_width = max(12, int(0.08 * radius))
-        cv2.circle(
-            residual_mask,
-            (int(round(center_x)), int(round(center_y))),
-            int(round(radius)),
-            0,
-            erase_width,
+        hole_candidates = _contour_circle_candidates(
+            closed_mask, 0.005 * outline_area
         )
+        hole_candidates.extend(_hough_circles(closed_mask, stroke_width))
 
-    outline_vertices, outline_contour = _find_outline_polygon(residual_mask)
-    drawing_points = cv2.findNonZero(binary_mask)
-    if drawing_points is None:
-        drawing_bounds = (0, 0, 0, 0)
-    else:
-        x, y, width, height = cv2.boundingRect(drawing_points)
-        drawing_bounds = (x, y, width, height)
-
-    outline_circle: dict[str, object] | None = None
-    hole_circles: list[tuple[float, float, float]] = []
-    for circle in sorted(circles, key=lambda item: item[2], reverse=True):
-        diameter = circle[2] * 2
-        large_enough = (
-            diameter > 0.55 * drawing_bounds[2]
-            and diameter > 0.55 * drawing_bounds[3]
+    refined_holes: list[tuple[float, float, float]] = []
+    for candidate in _deduplicate_circles(hole_candidates):
+        if not _inside_outline(candidate, outline_circle, outer_contour):
+            continue
+        refined = _refine_circle(
+            closed_mask,
+            (candidate[0], candidate[1]),
+            candidate[2],
+            stroke_width,
         )
-        inside_polygon = _is_inside_polygon(
-            circle, outline_contour
-        )
-        if outline_circle is None and large_enough and not inside_polygon:
-            outline_circle = {
-                "center": (circle[0], circle[1]),
-                "radius": circle[2],
-            }
-        else:
-            hole_circles.append(circle)
-
-    if outline_circle is not None:
-        outline_vertices = None
-    elif outline_vertices is None:
-        outline_vertices, outline_contour = _find_outline_polygon(binary_mask)
-    if outline_circle is None and outline_vertices is not None:
-        points = np.asarray(outline_vertices, dtype=np.int32).reshape(-1, 1, 2)
-        cv2.polylines(
-            residual_mask,
-            [points],
-            True,
-            0,
-            max(12, int(round(4 * stroke_width))),
-        )
-
-    holes = [
+        if (
+            refined is not None
+            and _inside_outline(refined, outline_circle, outer_contour)
+        ):
+            refined_holes.append(refined)
+    refined_holes = _deduplicate_circles(refined_holes)
+    refined_holes.sort(key=lambda item: (item[1], item[0]))
+    holes: list[HoleData] = [
         {
             "id": f"hole_{index}",
             "center": (circle[0], circle[1]),
             "radius": circle[2],
         }
-        for index, circle in enumerate(
-            sorted(hole_circles, key=lambda item: (item[1], item[0])), 1
-        )
+        for index, circle in enumerate(refined_holes, 1)
     ]
+
+    clean_line_mask = binary_mask.copy()
+    if outline_circle is not None:
+        outline_data = (
+            float(outline_circle["center"][0]),
+            float(outline_circle["center"][1]),
+            float(outline_circle["radius"]),
+        )
+        _erase_circle_band(
+            clean_line_mask,
+            outline_data,
+            max(16, int(0.09 * outline_data[2])),
+        )
+    for circle in refined_holes:
+        _erase_circle_band(
+            clean_line_mask,
+            circle,
+            max(12, int(0.09 * circle[2])),
+        )
+    if outline_vertices is not None:
+        vertices = np.asarray(outline_vertices, dtype=np.int32).reshape(-1, 1, 2)
+        cv2.polylines(
+            clean_line_mask,
+            [vertices],
+            True,
+            0,
+            max(10, int(stroke_width * 3.0)),
+        )
+
     return {
         "outline_circle": outline_circle,
         "outline_vertices": outline_vertices,
         "holes": holes,
-        "centerlines": _extract_centerlines(residual_mask, stroke_width),
-        "residual_mask": residual_mask,
+        "centerlines": _extract_centerlines(clean_line_mask),
+        "residual_mask": clean_line_mask,
     }

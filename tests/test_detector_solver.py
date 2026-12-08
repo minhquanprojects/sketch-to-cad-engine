@@ -48,17 +48,17 @@ def _detect(
 
 
 def test_large_circle_with_two_diameters_has_no_phantom_circles(tmp_path):
-    image, mask = _drawing((700, 700))
-    _circle(image, mask, (350, 350), 230)
-    _line(image, mask, (120, 350), (580, 350))
-    _line(image, mask, (350, 120), (350, 580))
+    image, mask = _drawing((640, 640))
+    _circle(image, mask, (320, 320), 300)
+    _line(image, mask, (20, 320), (620, 320))
+    _line(image, mask, (320, 20), (320, 620))
 
     raw, sketch = _detect(image, mask, tmp_path / "missing.onnx")
 
     assert raw["outline_circle"] is not None
     assert raw["holes"] == []
     assert sketch.outline.center is not None
-    assert sketch.outline.radius > 200
+    assert sketch.outline.radius == pytest.approx(300, abs=5)
     assert len(sketch.centerlines) == 2
     first, second = sketch.centerlines
     first_direction = np.array(first.end) - np.array(first.start)
@@ -74,6 +74,17 @@ def test_large_circle_with_two_diameters_has_no_phantom_circles(tmp_path):
             float(direction[0] * offset[1] - direction[1] * offset[0])
         ) / np.linalg.norm(direction)
         assert distance < 0.01
+
+
+def test_square_outline_is_not_misclassified_by_circularity(tmp_path):
+    image, mask = _drawing((400, 400))
+    cv2.rectangle(image, (70, 70), (330, 330), 20, 5, cv2.LINE_AA)
+    cv2.rectangle(mask, (70, 70), (330, 330), 255, 5, cv2.LINE_AA)
+
+    raw, sketch = _detect(image, mask, tmp_path / "missing.onnx")
+
+    assert raw["outline_circle"] is None
+    assert len(sketch.outline.vertices or []) == 4
 
 
 def test_skew_quad_and_intersecting_holes_have_clean_geometry(tmp_path):
@@ -94,9 +105,41 @@ def test_skew_quad_and_intersecting_holes_have_clean_geometry(tmp_path):
     assert len(sketch.outline.vertices or []) == 4
     assert len(sketch.holes) == 2
     assert not sketch.centerlines
+    solved_vertices = np.asarray(sketch.outline.vertices)
+    for vertex in vertices:
+        distances = np.linalg.norm(solved_vertices - np.asarray(vertex), axis=1)
+        assert float(np.min(distances)) < 15
     for hole in sketch.holes:
+        assert hole.radius == pytest.approx(55, abs=8)
         x, y = np.rint(hole.center).astype(int)
         assert raw["residual_mask"][y, x] == 0
+
+
+def test_solver_keeps_only_two_longest_orthogonal_centerlines():
+    raw = {
+        "outline_circle": {"center": (200.0, 200.0), "radius": 100.0},
+        "outline_vertices": None,
+        "holes": [],
+        "centerlines": [
+            {"start": (110, 200), "end": (290, 200)},
+            {"start": (200, 110), "end": (200, 290)},
+            {"start": (136, 136), "end": (264, 264)},
+            {"start": (136, 264), "end": (264, 136)},
+            {"start": (160, 200), "end": (240, 200)},
+            {"start": (110, 230), "end": (290, 230)},
+        ],
+    }
+
+    sketch = solve_sketch_ir(raw, 4.0)
+
+    assert len(sketch.centerlines) == 2
+    first = np.asarray(sketch.centerlines[0].end) - np.asarray(
+        sketch.centerlines[0].start
+    )
+    second = np.asarray(sketch.centerlines[1].end) - np.asarray(
+        sketch.centerlines[1].start
+    )
+    assert abs(float(first @ second)) < 1e-6
 
 
 def test_broken_centerline_through_hole_is_joined_and_extended(tmp_path):
