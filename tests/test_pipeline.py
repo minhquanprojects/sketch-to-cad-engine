@@ -19,6 +19,7 @@ from sketch2cad.processor import (
     detect_file,
     snap_line,
 )
+from sketch2cad.pipeline import run_sketch_pipeline
 from sketch2cad.renderer import render
 
 
@@ -435,9 +436,13 @@ def test_render_writes_png_and_pdf(sketch, tmp_path: Path):
     assert image.shape[1] == pytest.approx(297 / 25.4 * 300, abs=2)
 
 
-def test_cli_end_to_end(sketch, tmp_path: Path):
+def test_cli_end_to_end(tmp_path: Path):
     source = tmp_path / "sketch.jpg"
-    cv2.imwrite(str(source), sketch)
+    image = np.full((900, 1200, 3), 255, dtype=np.uint8)
+    cv2.rectangle(image, (100, 120), (800, 700), (30, 30, 30), 5)
+    cv2.circle(image, (450, 410), 90, (30, 30, 30), 5)
+    cv2.line(image, (150, 410), (750, 410), (30, 30, 30), 4)
+    cv2.imwrite(str(source), image)
     out = tmp_path / "out"
 
     code = main(["--input", str(source), "--output_dir", str(out)])
@@ -449,3 +454,35 @@ def test_cli_end_to_end(sketch, tmp_path: Path):
 
 def test_cli_missing_input(tmp_path: Path):
     assert main(["--input", str(tmp_path / "missing.jpg")]) == 1
+
+
+def test_run_sketch_pipeline_returns_ir_and_exports_png_pdf(tmp_path: Path):
+    image = np.full((600, 800, 3), 255, dtype=np.uint8)
+    cv2.rectangle(image, (100, 100), (700, 500), (30, 30, 30), 5)
+    cv2.circle(image, (400, 300), 60, (30, 30, 30), 5)
+    cv2.line(image, (150, 300), (650, 300), (30, 30, 30), 4)
+
+    sketch_ir, figure = run_sketch_pipeline(image, tmp_path / "missing.onnx")
+
+    assert sketch_ir.outline.vertices is not None
+    assert len(sketch_ir.holes) == 1
+    assert len(sketch_ir.centerlines) == 1
+    png = tmp_path / "result.png"
+    pdf = tmp_path / "result.pdf"
+    figure.savefig(png, dpi=100)
+    figure.savefig(pdf)
+
+    assert png.stat().st_size > 0
+    assert pdf.read_bytes().startswith(b"%PDF")
+    rendered_png, rendered_pdf = render(
+        sketch_ir, tmp_path, basename="rendered"
+    )
+    assert rendered_png.stat().st_size > 0
+    assert rendered_pdf.read_bytes().startswith(b"%PDF")
+
+
+def test_run_sketch_pipeline_reports_input_validation_errors():
+    image = np.full((80, 120), 255, dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="Ảnh đầu vào không hợp lệ"):
+        run_sketch_pipeline(image)

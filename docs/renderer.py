@@ -17,6 +17,7 @@ from matplotlib.patches import Polygon
 from matplotlib.patches import Rectangle as RectPatch
 
 from .models import TechnicalDrawing
+from .contracts import SketchIR
 
 XY = tuple[float, float]
 
@@ -164,7 +165,7 @@ def _draw_sheet(ax, page_w: float, page_h: float, title: str, date: str) -> None
 
 
 def render(
-    drawing: TechnicalDrawing,
+    drawing: TechnicalDrawing | SketchIR,
     output_dir: str | Path,
     title: str = "Untitled",
     basename: str = "drawing",
@@ -184,6 +185,13 @@ def render(
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if isinstance(drawing, SketchIR):
+        figure = render_sketch_ir(drawing, title)
+        png_path = output_dir / f"{basename}.png"
+        pdf_path = output_dir / f"{basename}.pdf"
+        figure.savefig(png_path, dpi=dpi)
+        figure.savefig(pdf_path)
+        return png_path, pdf_path
 
     xmin, ymin, xmax, ymax = _bounds(drawing)
     landscape = (xmax - xmin) >= (ymax - ymin)
@@ -218,3 +226,160 @@ def render(
     figure.savefig(png_path, dpi=dpi)
     figure.savefig(pdf_path)
     return png_path, pdf_path
+
+
+def render_sketch_ir(
+    sketch_ir: SketchIR,
+    title: str = "Untitled",
+) -> Figure:
+    """Render a solved sketch representation as an ISO-style drawing."""
+    xs: list[float] = []
+    ys: list[float] = []
+
+    if sketch_ir.outline.vertices is not None:
+        outline_points = list(sketch_ir.outline.vertices)
+    else:
+        center = sketch_ir.outline.center
+        radius = sketch_ir.outline.radius
+        if center is None or radius is None:
+            raise ValueError("SketchIR has an incomplete circular outline")
+        outline_points = [
+            (center[0] - radius, center[1] - radius),
+            (center[0] + radius, center[1] + radius),
+        ]
+    xs.extend(point[0] for point in outline_points)
+    ys.extend(point[1] for point in outline_points)
+
+    for hole in sketch_ir.holes:
+        xs.extend((hole.center[0] - hole.radius, hole.center[0] + hole.radius))
+        ys.extend((hole.center[1] - hole.radius, hole.center[1] + hole.radius))
+    for centerline in sketch_ir.centerlines:
+        xs.extend((centerline.start[0], centerline.end[0]))
+        ys.extend((centerline.start[1], centerline.end[1]))
+
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+    landscape = (xmax - xmin) >= (ymax - ymin)
+    page_w, page_h = (297.0, 210.0) if landscape else (210.0, 297.0)
+
+    figure = Figure(figsize=(page_w / _MM_PER_INCH, page_h / _MM_PER_INCH))
+    ax = figure.add_axes((0, 0, 1, 1))
+    ax.set_xlim(0, page_w)
+    ax.set_ylim(0, page_h)
+    ax.set_aspect("equal")
+    ax.axis("off")
+
+    left, right = _MARGIN + 18, page_w - _MARGIN - 18
+    bottom, top = _MARGIN + _TITLE_H + 15, page_h - _MARGIN - 15
+    span_x, span_y = max(xmax - xmin, 1.0), max(ymax - ymin, 1.0)
+    scale = min((right - left) / span_x, (top - bottom) / span_y)
+    mid_x, mid_y = (xmin + xmax) / 2, (ymin + ymax) / 2
+
+    def to_page(x: float, y: float) -> XY:
+        return (
+            (left + right) / 2 + (x - mid_x) * scale,
+            (bottom + top) / 2 - (y - mid_y) * scale,
+        )
+
+    if sketch_ir.outline.vertices is not None:
+        polygon_points = [
+            to_page(*point) for point in sketch_ir.outline.vertices
+        ]
+        ax.add_patch(
+            Polygon(
+                polygon_points,
+                closed=True,
+                fill=False,
+                linewidth=_OBJECT_LW,
+                edgecolor="black",
+            )
+        )
+        centroid = (
+            sum(point[0] for point in polygon_points) / len(polygon_points),
+            sum(point[1] for point in polygon_points) / len(polygon_points),
+        )
+        for index, first in enumerate(polygon_points):
+            second = polygon_points[(index + 1) % len(polygon_points)]
+            dx, dy = second[0] - first[0], second[1] - first[1]
+            midpoint = (
+                (first[0] + second[0]) / 2,
+                (first[1] + second[1]) / 2,
+            )
+            normal = (-dy, dx)
+            toward_center = (
+                normal[0] * (centroid[0] - midpoint[0])
+                + normal[1] * (centroid[1] - midpoint[1])
+            )
+            offset = -7 if toward_center > 0 else 7
+            _dimension(
+                ax,
+                first,
+                second,
+                offset,
+                f"{math.dist(first, second) / scale:.0f}",
+            )
+    else:
+        center = sketch_ir.outline.center
+        radius = sketch_ir.outline.radius
+        if center is None or radius is None:
+            raise ValueError("SketchIR has an incomplete circular outline")
+        page_center = to_page(*center)
+        page_radius = radius * scale
+        ax.add_patch(
+            CirclePatch(
+                page_center,
+                page_radius,
+                fill=False,
+                linewidth=_OBJECT_LW,
+                edgecolor="black",
+            )
+        )
+        edge = (
+            page_center[0] + page_radius / math.sqrt(2),
+            page_center[1] + page_radius / math.sqrt(2),
+        )
+        ax.annotate(
+            f"Ø{2 * radius:.0f}",
+            xy=edge,
+            xytext=(edge[0] + 8, edge[1] + 8),
+            fontsize=7,
+            arrowprops={"arrowstyle": "-|>", "lw": _THIN_LW, "color": "black"},
+        )
+
+    for hole in sketch_ir.holes:
+        page_center = to_page(*hole.center)
+        page_radius = hole.radius * scale
+        ax.add_patch(
+            CirclePatch(
+                page_center,
+                page_radius,
+                fill=False,
+                linewidth=_OBJECT_LW,
+                edgecolor="black",
+            )
+        )
+        edge = (
+            page_center[0] + page_radius / math.sqrt(2),
+            page_center[1] + page_radius / math.sqrt(2),
+        )
+        ax.annotate(
+            f"Ø{2 * hole.radius:.0f}",
+            xy=edge,
+            xytext=(edge[0] + 7, edge[1] + 7),
+            fontsize=7,
+            arrowprops={"arrowstyle": "-|>", "lw": _THIN_LW, "color": "black"},
+        )
+
+    for centerline in sketch_ir.centerlines:
+        start = to_page(*centerline.start)
+        end = to_page(*centerline.end)
+        ax.plot(
+            [start[0], end[0]],
+            [start[1], end[1]],
+            color="#00549f",
+            linewidth=_THIN_LW,
+            linestyle=_CENTER_STYLE,
+        )
+
+    _draw_sheet(ax, page_w, page_h, title, dt.date.today().isoformat())
+    return figure

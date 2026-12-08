@@ -80,7 +80,19 @@
             await pyodide.loadPackage(['numpy', 'opencv-python', 'matplotlib', 'pydantic']);
             
             pyodide.FS.mkdir('/sketch2cad');
-            const files = ['__init__.py', 'models.py', 'processor.py', 'renderer.py', 'main.py'];
+            const files = [
+                '__init__.py',
+                'cli.py',
+                'contracts.py',
+                'detector.py',
+                'main.py',
+                'models.py',
+                'pipeline.py',
+                'preprocess.py',
+                'processor.py',
+                'renderer.py',
+                'solver.py',
+            ];
             for (const f of files) {
                 const resp = await fetch('./' + f);
                 if (!resp.ok) throw new Error('Unable to load ' + f);
@@ -95,9 +107,7 @@
             try {
                 const modelUrl = new URL(
                     'models/best.onnx',
-                    window.location.href.endsWith('/')
-                        ? window.location.href
-                        : window.location.href + '/'
+                    window.location.href
                 ).href;
                 const response = await fetch(modelUrl, {
                     signal: controller.signal,
@@ -125,8 +135,7 @@
                 sys.path.insert(0, '/')
                 import matplotlib
                 matplotlib.use('Agg')
-                from sketch2cad.processor import detect_file
-                from sketch2cad.renderer import render
+                from sketch2cad.pipeline import run_sketch_pipeline
             `);
             statusEl.textContent = modelStatus + " Select a sketch image and click 'Convert to CAD'.";
             runBtn.textContent = "Convert to CAD";
@@ -158,9 +167,28 @@
             pyodide.globals.set("drawing_title", title);
 
             const summary = await pyodide.runPythonAsync(`
-                drawing = detect_file('/input.png')
-                render(drawing, '/', title=drawing_title, basename='output')
-                f"Detected {len(drawing.lines)} line(s), {len(drawing.rectangles)} rectangle(s), {len(drawing.circles)} circle(s)."
+                sketch_ir, figure = run_sketch_pipeline(
+                    '/input.png',
+                    model_path='/models/best.onnx'
+                    if __import__('os').path.isfile('/models/best.onnx')
+                    else None,
+                )
+                display_title = (
+                    drawing_title
+                    if len(drawing_title) <= 40
+                    else drawing_title[:39] + '…'
+                )
+                for text in figure.axes[0].texts:
+                    if text.get_text() == 'Untitled':
+                        text.set_text(display_title)
+                figure.savefig('/output.png', dpi=300)
+                figure.savefig('/output.pdf')
+                outline = (
+                    'circular'
+                    if sketch_ir.outline.center is not None
+                    else 'polygonal'
+                )
+                f"SketchIR: {outline} outline, {len(sketch_ir.holes)} hole(s), {len(sketch_ir.centerlines)} centerline(s)."
             `);
 
             const pngData = pyodide.FS.readFile('/output.png');
