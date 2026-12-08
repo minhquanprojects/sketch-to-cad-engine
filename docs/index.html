@@ -167,29 +167,42 @@
             pyodide.globals.set("drawing_title", title);
 
             const summary = await pyodide.runPythonAsync(`
-                sketch_ir, figure = run_sketch_pipeline(
-                    '/input.png',
-                    model_path='/models/best.onnx'
-                    if __import__('os').path.isfile('/models/best.onnx')
-                    else None,
-                )
-                display_title = (
-                    drawing_title
-                    if len(drawing_title) <= 40
-                    else drawing_title[:39] + '…'
-                )
-                for text in figure.axes[0].texts:
-                    if text.get_text() == 'Untitled':
-                        text.set_text(display_title)
-                figure.savefig('/output.png', dpi=300)
-                figure.savefig('/output.pdf')
-                outline = (
-                    'circular'
-                    if sketch_ir.outline.center is not None
-                    else 'polygonal'
-                )
-                f"SketchIR: {outline} outline, {len(sketch_ir.holes)} hole(s), {len(sketch_ir.centerlines)} centerline(s)."
+                try:
+                    sketch_ir, figure = run_sketch_pipeline(
+                        '/input.png',
+                        model_path='/models/best.onnx'
+                        if __import__('os').path.isfile('/models/best.onnx')
+                        else None,
+                    )
+                except ValueError as error:
+                    if not str(error).startswith('Ảnh đầu vào không hợp lệ:'):
+                        raise
+                    summary = 'INPUT_VALIDATION_ERROR:' + str(error)
+                else:
+                    display_title = (
+                        drawing_title
+                        if len(drawing_title) <= 40
+                        else drawing_title[:39] + '…'
+                    )
+                    for text in figure.axes[0].texts:
+                        if text.get_text() == 'Untitled':
+                            text.set_text(display_title)
+                    figure.savefig('/output.png', dpi=300)
+                    figure.savefig('/output.pdf')
+                    outline = (
+                        'circular'
+                        if sketch_ir.outline.center is not None
+                        else 'polygonal'
+                    )
+                    summary = f"SketchIR: {outline} outline, {len(sketch_ir.holes)} hole(s), {len(sketch_ir.centerlines)} centerline(s)."
+                summary
             `);
+            if (summary.startsWith('INPUT_VALIDATION_ERROR:')) {
+                statusEl.textContent = summary.slice(
+                    'INPUT_VALIDATION_ERROR:'.length
+                );
+                return;
+            }
 
             const pngData = pyodide.FS.readFile('/output.png');
             const pdfData = pyodide.FS.readFile('/output.pdf');

@@ -137,10 +137,9 @@ def validate_input(image: np.ndarray) -> tuple[bool, list[str]]:
     if gray.shape[0] < 100 or gray.shape[1] < 100:
         return False, ["INPUT_IMAGE_TOO_SMALL"]
 
-    low, high = np.percentile(gray, [0.1, 99.9])
-    contrast_ratio = (float(high) + 12.75) / (float(low) + 12.75)
+    background_level, stroke_level = np.percentile(gray, [85, 0.5])
     errors = []
-    if contrast_ratio < 1.8:
+    if float(background_level - stroke_level) < 25:
         errors.append("INPUT_CONTRAST_TOO_LOW")
     if _has_multiple_large_parts(gray):
         errors.append("MULTIPLE_PARTS_DETECTED")

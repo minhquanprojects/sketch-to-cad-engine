@@ -73,6 +73,16 @@ def test_validate_input_rejects_low_contrast():
     assert "INPUT_CONTRAST_TOO_LOW" in errors
 
 
+def test_validate_input_accepts_faint_thin_pencil_on_white_paper():
+    image = np.full((400, 600), 255, dtype=np.uint8)
+    cv2.rectangle(image, (50, 50), (550, 350), 220, 2, cv2.LINE_AA)
+
+    valid, errors = validate_input(image)
+
+    assert valid
+    assert errors == []
+
+
 def test_validate_input_rejects_multiple_large_parts():
     image = np.full((500, 700), 255, dtype=np.uint8)
     cv2.rectangle(image, (40, 100), (270, 400), 20, 5)
